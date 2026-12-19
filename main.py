@@ -28,7 +28,7 @@ from urllib.parse import urlparse
 from xml.etree import ElementTree
 
 import httpx
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Update
 from telegram.constants import ChatAction
 from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError, TimedOut
 from telegram.ext import (
@@ -70,6 +70,7 @@ logging.basicConfig(
 )
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("LOGIX-AI")
+NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
 SYSTEM_PROMPT = """تو LOGIX AI هستی؛ یک مهندس نرم‌افزار ارشد و دستیار شخصی کدنویسی.
 قوانین پاسخ:
@@ -679,8 +680,30 @@ def friendly_http_error(status: int, body: str) -> str:
         404: "مدل یا آدرس API پیدا نشد؛ نام مدل و Base URL را بررسی کن.",
         429: "محدودیت درخواست یا موجودی API تمام شده است؛ کمی بعد دوباره تلاش کن.",
     }
+    # متن واقعی خطای سرویس را از JSON بیرون می‌کشیم تا پیام تمیز دیده شود
+    message, code, link_url = "", "", ""
+    try:
+        error = (json.loads(body or "{}") or {}).get("error") or {}
+        if isinstance(error, dict):
+            message = str(error.get("message") or "")
+            code = str(error.get("code") or "")
+            link_url = str(error.get("link_url") or "")
+        elif error:
+            message = str(error)
+    except (ValueError, AttributeError):
+        pass
+    if code == "link_required" or "linked GitHub or Telegram" in message:
+        return (
+            "خطای 403: حساب تو در این سایت هنوز کامل فعال نشده است.\n"
+            "برای استفاده رایگان باید حساب GitHub یا تلگرامت را به حسابت در "
+            "سایت وصل کنی:\n"
+            f"{link_url or 'https://100milionseek.top/dashboard'}\n"
+            "بعد از وصل‌کردن، برگرد و «تست دوباره» را بزن."
+        )
     hint = hints.get(status, "خطای سمت سرویس مدل رخ داد.")
-    detail = re.sub(r"\s+", " ", body or "")[:300]
+    detail = re.sub(r"\s+", " ", message).strip()[:300]
+    if not detail and body and not body.strip().startswith("{"):
+        detail = re.sub(r"\s+", " ", body).strip()[:300]
     return f"خطای {status}: {hint}" + (f"\nجزئیات سرویس: {detail}" if detail else "")
 
 
@@ -1800,6 +1823,7 @@ async def finish_add_model(update: Update, context: ContextTypes.DEFAULT_TYPE,
         try:
             await status.edit_text(
                 report + "\n\nبا این حال مدل ذخیره شود؟",
+                link_preview_options=NO_PREVIEW,
                 reply_markup=InlineKeyboardMarkup(
                     [[btn("🔁 تست دوباره", "model:retest_pending", "primary"),
                       btn("💾 ذخیره بدون تست", "model:save_pending", "success")],
@@ -2247,6 +2271,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 await query.edit_message_text(
                     f"🤖 {model['name']} | {model['model_id']}\n\n{report}",
                     reply_markup=model_detail_kb(model["id"]),
+                    link_preview_options=NO_PREVIEW,
                 )
 
         elif data == "model:delete_list":
@@ -2275,6 +2300,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 await query.edit_message_text(
                     f"🤖 {model['name']} | {model['model_id']}\n\n{report}",
                     reply_markup=model_detail_kb(model["id"]),
+                    link_preview_options=NO_PREVIEW,
                 )
 
         elif data.startswith("model:activate:"):
