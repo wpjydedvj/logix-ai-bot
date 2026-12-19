@@ -28,7 +28,7 @@ import zipfile
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import ClassVar
-from urllib.parse import quote_plus, unquote, urlparse
+from urllib.parse import quote, quote_plus, unquote, urlparse
 from xml.etree import ElementTree
 from zoneinfo import ZoneInfo
 
@@ -931,7 +931,10 @@ def features_text() -> str:
         "🌐 جستجوی وب با منبع\n"
         "🎨 ساخت عکس\n"
         "⏰ یادآوری‌ها\n"
-        "🎙️ پاسخ صوتی فارسی\n"
+        "🤖 تیم ایجنت‌های هوش مصنوعی\n"
+        "🌐 ساخت سایت از یک جمله\n"
+        "🎙️ مکالمه صوتی و پاسخ صوتی فارسی\n"
+        "🐙 اتصال به GitHub\n"
         "📄 خروجی PDF آخرین پاسخ\n"
         "🧹 پاک‌کردن حافظه گفتگو\n\n"
         "👇 یکی را انتخاب کن"
@@ -954,6 +957,19 @@ def features_kb() -> InlineKeyboardMarkup:
                     "voice:toggle",
                     "success",
                 ),
+            ],
+            [
+                btn("🤖 تیم ایجنت‌ها", "agents", "success"),
+                btn("🌐 ساخت سایت", "website", "primary"),
+            ],
+            [
+                btn(
+                    "🎙️ مکالمه صوتی: "
+                    + ("روشن ✅" if get_setting("voice_chat") == "on" else "خاموش"),
+                    "voicechat:toggle",
+                    "success",
+                ),
+                btn("🐙 اتصال GitHub", "github", "primary"),
             ],
             [btn("📄 خروجی PDF آخرین پاسخ", "pdf:last", "primary")],
             [btn("🧹 پاک‌کردن حافظه", "clear", "danger")],
@@ -2494,6 +2510,9 @@ async def process_ai_request(
             + f"\nحالت فعلی: {MODE_TITLES.get(mode, mode)}\n"
             + MODE_INSTRUCTIONS.get(mode, "")
         )
+        profile = get_setting("user_profile")
+        if profile:
+            system += f"\n\nشناخت تو از کاربر (سبک و سلیقه‌اش را رعایت کن):\n{profile}"
         summary = get_setting("chat_summary")
         if summary:
             system += f"\n\nخلاصه گفتگوهای قبلی:\n{summary}"
@@ -3143,6 +3162,10 @@ def project_detail_kb(project_id: int) -> InlineKeyboardMarkup:
                 btn("🗜 دانلود زیپ", f"project:zip:{project_id}", "primary"),
             ],
             [btn("✏️ ویرایش این پروژه", f"project:edit:{project_id}", "success")],
+            [
+                btn("🚀 آماده‌سازی انتشار", f"project:deploy:{project_id}", "success"),
+                btn("🐙 ارسال به GitHub", f"project:github:{project_id}", "primary"),
+            ],
             [
                 btn("🗑 حذف پروژه", f"project:delete:{project_id}", "danger"),
                 btn("📁 همه پروژه‌ها", "projects", "primary"),
@@ -4708,6 +4731,23 @@ async def summarize_history(user_id: int) -> None:
         )
         if summary.strip():
             set_setting("chat_summary", summary.strip()[:1500])
+        profile = await call_ai(
+            model,
+            [
+                {
+                    "role": "system",
+                    "content": "از گفتگو، سلیقه و سبک کاربر را یاد می‌گیری.",
+                },
+                {
+                    "role": "user",
+                    "content": "از این گفتگو در حداکثر ۵ خط فارسی بنویس کاربر "
+                    "چه سبک پاسخی دوست دارد، چه چیزهایی می‌سازد و چه "
+                    f"ترجیح‌هایی دارد:\n{text}",
+                },
+            ],
+        )
+        if profile.strip():
+            set_setting("user_profile", profile.strip()[:1200])
     except Exception:
         logger.exception("History summary failed")
 
@@ -4797,6 +4837,200 @@ def is_safe_public_url(url: str) -> bool:
     if host in ("localhost", "127.0.0.1", "::1"):
         return False
     return validate_base_url(url) is None
+
+
+async def agent_team(prompt: str) -> tuple[str, str]:
+    """تیم ایجنت‌ها: برنامه‌ریز، کدنویس و بازبین با هم پروژه را می‌سازند."""
+    model = active_model()
+    if not model:
+        raise AIError("اول از پنل مدیریت یک مدل اضافه کن.", status=400)
+    plan = await call_ai(
+        model,
+        [
+            {
+                "role": "system",
+                "content": "برنامه‌ریز ارشد نرم‌افزار هستی. فارسی و کوتاه بنویس.",
+            },
+            {
+                "role": "user",
+                "content": "برای این درخواست یک برنامه ساخت کوتاه بده: "
+                f"فایل‌ها، قابلیت‌ها و قدم‌های ساخت.\n\n{prompt}",
+            },
+        ],
+    )
+    draft = await call_ai(
+        model,
+        [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": f"درخواست: {prompt}\n\nبرنامه تیم:\n{plan}\n\n"
+                "حالا پروژه کامل را دقیقاً طبق برنامه بساز؛ همه فایل‌ها با "
+                "نام واقعی داخل بلوک کد باشند.",
+            },
+        ],
+    )
+    blocks = extract_code_blocks(draft)
+    report = ""
+    if blocks:
+        ok, report = await asyncio.to_thread(test_all_blocks, blocks)
+        if not ok:
+            draft = await call_ai(
+                model,
+                [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {
+                        "role": "user",
+                        "content": "این پاسخ در تست خودکار خطا داد:\n"
+                        f"{report}\n\nپاسخ قبلی:\n{draft[:12000]}\n\n"
+                        "نسخه کامل اصلاح‌شده را بده.",
+                    },
+                ],
+            )
+    review = await call_ai(
+        model,
+        [
+            {
+                "role": "system",
+                "content": "بازبین ارشد هستی؛ فارسی، کوتاه و صادقانه نظر بده.",
+            },
+            {
+                "role": "user",
+                "content": "این پروژه ساخته شده است. در حداکثر ۵ خط بگو "
+                f"چه ساخته شد و قدم بعدی کاربر چیست:\n{draft[:6000]}",
+            },
+        ],
+    )
+    summary = (
+        "🤖 تیم ایجنت‌ها کار را تمام کرد\n"
+        "━━━━━━━━━━━━━━\n"
+        f"🗂 برنامه‌ریز:\n{format_answer(plan)}\n\n"
+        f"🔍 بازبین:\n{format_answer(review)}"
+    )
+    return summary, draft
+
+
+async def build_website(prompt: str) -> str:
+    """از یک جمله، یک سایت کامل تک‌فایل HTML می‌سازد."""
+    model = active_model()
+    if not model:
+        raise AIError("اول از پنل مدیریت یک مدل اضافه کن.", status=400)
+    answer = await call_ai(
+        model,
+        [
+            {
+                "role": "system",
+                "content": "طراح و برنامه‌نویس وب حرفه‌ای هستی. فقط کد بده.",
+            },
+            {
+                "role": "user",
+                "content": "یک سایت کامل و زیبا به صورت یک فایل HTML تنها بساز "
+                "(CSS و JavaScript داخل همان فایل، راست‌چین و فارسی، واکنش‌گرا "
+                "برای موبایل، رنگ‌بندی شیک و مدرن، بدون نیاز به اینترنت).\n"
+                f"موضوع سایت: {prompt}\n"
+                "فقط یک بلوک کد html بده و هیچ توضیحی ننویس.",
+            },
+        ],
+    )
+    blocks = extract_code_blocks(answer)
+    for lang, code in blocks:
+        if lang.lower() in ("html", "") and "<html" in code.lower():
+            return code
+    if "<html" in answer.lower():
+        return answer[
+            answer.lower().index("<!doctype")
+            if "<!doctype" in answer.lower()
+            else answer.lower().index("<html") :
+        ]
+    raise AIError("مدل سایت معتبر نساخت؛ دوباره تلاش کن.", status=502)
+
+
+async def github_push_project(project) -> str:
+    """فایل‌های پروژه را داخل ریپازیتوری GitHub کاربر ذخیره می‌کند."""
+    token = decrypt_secret(get_setting("github_token") or "")
+    repo = (get_setting("github_repo") or "").strip()
+    if not token or "/" not in repo:
+        raise AIError(
+            "اول از بخش قابلیت‌ها ← اتصال GitHub، توکن و ریپازیتوری را تنظیم کن.",
+            status=400,
+        )
+    files = project_files(project)
+    if not files:
+        raise AIError("این پروژه فایلی ندارد.", status=400)
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+    }
+    pushed = []
+    async with httpx.AsyncClient(timeout=60, trust_env=False) as client:
+        for item in files:
+            name = item.get("filename") or "code.txt"
+            content = item.get("code") or ""
+            url = f"https://api.github.com/repos/{repo}/contents/{quote(name)}"
+            sha = None
+            existing = await client.get(url, headers=headers)
+            if existing.status_code == 200:
+                sha = existing.json().get("sha")
+            payload = {
+                "message": f"LOGIX AI: {project['title']}",
+                "content": base64.b64encode(content.encode()).decode(),
+            }
+            if sha:
+                payload["sha"] = sha
+            resp = await client.put(url, headers=headers, json=payload)
+            if resp.status_code not in (200, 201):
+                raise AIError(
+                    f"GitHub خطا داد ({resp.status_code}): {resp.text[:200]}",
+                    status=resp.status_code,
+                )
+            pushed.append(name)
+    return (
+        f"🐙 پروژه به GitHub ارسال شد\n━━━━━━━━━━━━━━\n"
+        f"📦 ریپازیتوری: {repo}\n"
+        f"📁 فایل‌ها: {fa_digits(len(pushed))} فایل\n"
+        + "\n".join(f"▫️ {name}" for name in pushed)
+        + f"\n\n🌐 مشاهده (https://github.com/{repo})"
+    )
+
+
+async def deploy_prepare(project, bot_token: str) -> str:
+    """ربات پروژه را در تلگرام آماده انتشار می‌کند: بررسی توکن و تنظیم پروفایل."""
+    base = f"https://api.telegram.org/bot{bot_token}"
+    async with httpx.AsyncClient(timeout=30, trust_env=False) as client:
+        me = await client.get(f"{base}/getMe")
+        data = (
+            me.json()
+            if me.headers.get("content-type", "").startswith("application/json")
+            else {}
+        )
+        if not data.get("ok"):
+            raise AIError("توکن ربات معتبر نیست؛ از BotFather دوباره بگیر.", status=400)
+        username = data["result"].get("username", "")
+        await client.post(
+            f"{base}/setMyCommands",
+            json={
+                "commands": [
+                    {"command": "start", "description": "شروع ربات"},
+                    {"command": "help", "description": "راهنما"},
+                ]
+            },
+        )
+        await client.post(
+            f"{base}/setMyDescription",
+            json={"description": f"🤖 {project['title']} — ساخته‌شده با LOGIX AI ✨"},
+        )
+        await client.post(
+            f"{base}/setMyShortDescription",
+            json={"short_description": f"🤖 {project['title']}"[:120]},
+        )
+    return (
+        "🚀 ربات آماده انتشار شد\n"
+        "━━━━━━━━━━━━━━\n"
+        f"🤖 ربات: @{username}\n"
+        "✅ توکن بررسی شد و پروفایل و دستورهای ربات تنظیم شد.\n\n"
+        "📌 قدم آخر: زیپ همین پروژه را در Wispbyte آپلود کن، توکن و آیدی "
+        "خودت را در main.py بگذار و سرور را روشن کن؛ رباتت آنلاین می‌شود."
+    )
 
 
 async def reminder_loop(bot) -> None:
@@ -5356,6 +5590,100 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                     ),
                 )
 
+        elif data == "agents":
+            context.user_data["flow"] = {"step": "agents_prompt"}
+            await query.edit_message_text(
+                "🤖 تیم ایجنت‌های هوش مصنوعی\n━━━━━━━━━━━━━━\n"
+                "چه پروژه‌ای می‌خواهی؟ بگو تا تیم شروع کند:\n"
+                "🗂 برنامه‌ریز برنامه می‌ریزد\n"
+                "💻 کدنویس پروژه را می‌سازد\n"
+                "🧪 تست خودکار انجام می‌شود\n"
+                "🔍 بازبین نتیجه را بررسی می‌کند",
+                reply_markup=InlineKeyboardMarkup(
+                    [[btn("❌ انصراف", "features", "danger")]]
+                ),
+            )
+
+        elif data == "website":
+            context.user_data["flow"] = {"step": "website_prompt"}
+            await query.edit_message_text(
+                "🌐 ساخت سایت از یک جمله\n━━━━━━━━━━━━━━\n"
+                "بگو چه سایتی می‌خواهی؛ مثلاً:\n"
+                "«سایت فروش کفش با صفحه محصولات و سبد خرید»\n\n"
+                "سایت کامل را به صورت فایل آماده تحویل می‌گیری.",
+                reply_markup=InlineKeyboardMarkup(
+                    [[btn("❌ انصراف", "features", "danger")]]
+                ),
+            )
+
+        elif data == "voicechat:toggle":
+            new_value = "off" if get_setting("voice_chat") == "on" else "on"
+            set_setting("voice_chat", new_value)
+            if new_value == "on":
+                set_setting("voice_reply", "on")
+            await query.edit_message_text(
+                "🎙️ مکالمه صوتی "
+                + (
+                    "روشن شد؛ ویس بفرست تا متن صدایت را بفهمم و با ویس فارسی جواب بدهم."
+                    if new_value == "on"
+                    else "خاموش شد."
+                )
+                + "\n\n"
+                + features_text(),
+                reply_markup=features_kb(),
+            )
+
+        elif data == "github":
+            repo = get_setting("github_repo") or ""
+            has_token = bool(get_setting("github_token"))
+            context.user_data["flow"] = {"step": "github_token"}
+            await query.edit_message_text(
+                "🐙 اتصال به GitHub\n━━━━━━━━━━━━━━\n"
+                + (
+                    f"✅ متصل است به: {repo}\nبرای تغییر، توکن جدید بفرست.\n\n"
+                    if has_token and repo
+                    else ""
+                )
+                + "توکن GitHub را بفرست (از GitHub ← Settings ← "
+                "Developer settings ← Personal access tokens).\n"
+                "🔐 توکن رمزنگاری‌شده ذخیره و پیامت بلافاصله پاک می‌شود.",
+                reply_markup=InlineKeyboardMarkup(
+                    [[btn("❌ انصراف", "features", "danger")]]
+                ),
+            )
+
+        elif data.startswith("project:deploy:"):
+            project_id = int(data.rsplit(":", 1)[1])
+            context.user_data["flow"] = {
+                "step": "deploy_token",
+                "project_id": project_id,
+            }
+            await query.edit_message_text(
+                "🚀 آماده‌سازی انتشار\n━━━━━━━━━━━━━━\n"
+                "توکن رباتی را که از BotFather گرفته‌ای بفرست تا بررسی کنم "
+                "و پروفایل و دستورهایش را تنظیم کنم.\n"
+                "🔐 پیام حاوی توکن بلافاصله پاک می‌شود و توکن ذخیره نمی‌شود.",
+                reply_markup=InlineKeyboardMarkup(
+                    [[btn("❌ انصراف", "projects", "danger")]]
+                ),
+            )
+
+        elif data.startswith("project:github:"):
+            project_id = int(data.rsplit(":", 1)[1])
+            project = get_project(project_id)
+            await query.edit_message_text("🐙 در حال ارسال پروژه به GitHub...")
+            try:
+                result = await github_push_project(project)
+            except Exception as exc:  # noqa: BLE001
+                await query.edit_message_text(
+                    f"❌ ارسال به GitHub ناموفق بود: {exc}",
+                    reply_markup=project_detail_kb(project_id),
+                )
+            else:
+                await query.edit_message_text(
+                    result, reply_markup=project_detail_kb(project_id)
+                )
+
         elif data == "health":
             await query.edit_message_text(
                 health_text(),
@@ -5657,6 +5985,118 @@ async def handle_flow_text(
     chat = update.effective_chat
     cancel_row = InlineKeyboardMarkup([[btn("❌ انصراف", "admin", "danger")]])
 
+    if step == "agents_prompt":
+        context.user_data.pop("flow", None)
+        status = await chat.send_message(
+            "🤖 تیم ایجنت‌ها شروع کرد...\n🗂 برنامه‌ریز در حال برنامه‌ریزی است"
+        )
+        try:
+            summary, draft = await agent_team(text)
+        except Exception as exc:  # noqa: BLE001
+            await status.edit_text(
+                f"❌ تیم ایجنت‌ها ناموفق بود: {exc}", reply_markup=back_kb()
+            )
+            return True
+        await status.delete()
+        for chunk in split_text(summary):
+            await chat.send_message(chunk)
+        files = ensure_project_files(
+            code_files(extract_named_blocks(draft)), make_project_title(text, "write")
+        )
+        project_id = save_project(
+            make_project_title(text, "write"),
+            "write",
+            text,
+            draft,
+            files,
+            "",
+            (active_model() or {}).get("name", ""),
+        )
+        context.user_data["last_answer"] = draft
+        context.user_data["last_title"] = make_project_title(text, "write")
+        await deliver_answer(chat, draft, "", project_id, files=files)
+        return True
+
+    if step == "website_prompt":
+        context.user_data.pop("flow", None)
+        status = await chat.send_message("🌐 در حال ساخت سایت...")
+        try:
+            site_html = await build_website(text)
+        except Exception as exc:  # noqa: BLE001
+            await status.edit_text(
+                f"❌ ساخت سایت ناموفق بود: {exc}", reply_markup=back_kb()
+            )
+            return True
+        await status.delete()
+        project_id = save_project(
+            make_project_title(text, "write"),
+            "write",
+            text,
+            site_html,
+            [{"filename": "index.html", "code": site_html}],
+            "",
+            (active_model() or {}).get("name", ""),
+        )
+        await chat.send_document(
+            document=io.BytesIO(site_html.encode()),
+            filename="index.html",
+            caption=(
+                "🌐 سایتت آماده است\n"
+                "📱 فایل را باز کن تا سایت را ببینی؛ در پروژه‌های من هم ذخیره شد."
+            ),
+            reply_markup=project_detail_kb(project_id),
+        )
+        return True
+
+    if step == "github_token":
+        token = text.strip()
+        if len(token) < 20:
+            await chat.send_message(
+                "⚠️ این شبیه توکن GitHub نیست؛ توکن کامل را بفرست.",
+                reply_markup=InlineKeyboardMarkup(
+                    [[btn("❌ انصراف", "features", "danger")]]
+                ),
+            )
+            return True
+        set_setting("github_token", encrypt_secret(token))
+        context.user_data["flow"] = {"step": "github_repo"}
+        await chat.send_message(
+            "✅ توکن ذخیره شد.\n\nحالا اسم ریپازیتوری را به شکل "
+            "username/repo بفرست؛ مثلاً: wpjydedvj/logix-ai-bot"
+        )
+        return True
+
+    if step == "github_repo":
+        repo = text.strip().strip("/")
+        if "/" not in repo or " " in repo:
+            await chat.send_message("⚠️ قالب درست این است: username/repo\nدوباره بفرست.")
+            return True
+        context.user_data.pop("flow", None)
+        set_setting("github_repo", repo)
+        await chat.send_message(
+            f"🐙 GitHub متصل شد به {repo}\n"
+            "حالا از جزئیات هر پروژه با دکمه «🐙 ارسال به GitHub» "
+            "فایل‌هایش را مستقیم آنجا ذخیره کن.",
+            reply_markup=features_kb(),
+        )
+        return True
+
+    if step == "deploy_token":
+        project_id = flow.get("project_id")
+        context.user_data.pop("flow", None)
+        project = get_project(project_id) if project_id else None
+        status = await chat.send_message("🚀 در حال آماده‌سازی انتشار...")
+        try:
+            result = await deploy_prepare(project, text.strip())
+        except Exception as exc:  # noqa: BLE001
+            await status.edit_text(
+                f"❌ آماده‌سازی انتشار ناموفق بود: {exc}",
+                reply_markup=project_detail_kb(project_id),
+            )
+            return True
+        await status.edit_text(result, reply_markup=project_detail_kb(project_id))
+        return True
+
     if step == "web_search":
         context.user_data.pop("flow", None)
         await chat.send_message("🌐 در حال جستجو در اینترنت...")
@@ -5924,6 +6364,12 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = (update.effective_message.text or "").strip()
     if not text:
         return
+    flow_step = (context.user_data.get("flow") or {}).get("step")
+    if flow_step in ("github_token", "deploy_token"):
+        try:
+            await update.effective_message.delete()
+        except TelegramError:
+            pass
     if await handle_flow_text(update, context, text):
         return
 
