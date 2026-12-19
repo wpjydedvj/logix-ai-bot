@@ -1,6812 +1,1392 @@
-"""
-LOGIX AI - ربات تلگرامی شخصی کدنویسی
-فقط دو مورد زیر را ویرایش کن: توکن ربات و آیدی عددی خودت.
-"""
-
-from __future__ import annotations
-
-import ast
-import asyncio
+# ============================================================
+# LOGIX AI — نسخه رمزنگاری‌شده
+# کد اصلی ربات با رمزنگاری Fernet محافظت شده است.
+# فقط دو مقدار زیر را وارد کن (یا در Wispbyte به صورت
+# متغیر محیطی BOT_TOKEN و ADMIN_ID تنظیم کن).
+# ============================================================
 import base64
-import hashlib
-import html
-import io
-import ipaddress
-import json
-import logging
-import mimetypes
 import os
-import re
-import shutil
-import signal
-import sqlite3
-import subprocess
-import sys
-import tempfile
-import time
-import zipfile
-from datetime import datetime, timedelta
-from pathlib import Path
-from typing import ClassVar
-from urllib.parse import quote, quote_plus, unquote, urlparse
-from xml.etree import ElementTree
-from zoneinfo import ZoneInfo
+import zlib
 
-import httpx
-from cryptography.fernet import Fernet, InvalidToken
-from telegram import (
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    LinkPreviewOptions,
-    Update,
-)
-from telegram.constants import ChatAction
-from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError, TimedOut
-from telegram.ext import (
-    Application,
-    CallbackQueryHandler,
-    CommandHandler,
-    ContextTypes,
-    MessageHandler,
-    filters,
-)
-from telegram.request import HTTPXRequest
-
-# ============================================================
-# ⚙️ فقط همین دو خط را تغییر بده
-# ============================================================
 BOT_TOKEN = "توکن_ربات_را_اینجا_بگذار"
-ADMIN_ID = 0  # آیدی عددی تلگرام خودت، مثال: 123456789
-# ============================================================
+ADMIN_ID = 0
 
-# اگر در هاست متغیر محیطی تنظیم شده باشد، همان استفاده می‌شود.
-BOT_TOKEN = os.getenv("BOT_TOKEN", BOT_TOKEN).strip()
-try:
-    ADMIN_ID = int(os.getenv("ADMIN_ID", str(ADMIN_ID)))
-except ValueError:
-    ADMIN_ID = 0
+if BOT_TOKEN and "اینجا" not in BOT_TOKEN:
+    os.environ.setdefault("BOT_TOKEN", BOT_TOKEN)
+if ADMIN_ID:
+    os.environ.setdefault("ADMIN_ID", str(ADMIN_ID))
 
-BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = Path(os.getenv("LOGIX_DB", str(BASE_DIR / "logix.db")))
-START_TIME = time.time()
-MAX_FILE_SIZE = 20 * 1024 * 1024  # محدودیت دانلود فایل توسط ربات تلگرام
-MAX_TEXT_CHARS = 60_000  # حداکثر متن استخراج‌شده از هر فایل
-AI_TIMEOUT = 180  # ثانیه
-CODE_TIMEOUT = 8  # ثانیه برای اجرای آزمایشی کد
-
-
-logging.basicConfig(
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-    level=logging.INFO,
-)
-logging.getLogger("httpx").setLevel(logging.WARNING)
-logger = logging.getLogger("LOGIX-AI")
-NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
-
-
-class _RedactSecrets(logging.Filter):
-    """توکن ربات و کلیدهای API را از لاگ‌ها حذف می‌کند."""
-
-    _patterns: ClassVar = [
-        re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{30,}\b"),
-        re.compile(r"\b(?:sk|hms)-[A-Za-z0-9_-]{12,}\b"),
-        re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)\S+"),
-    ]
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        message = record.getMessage()
-        for pattern in self._patterns:
-            message = pattern.sub(
-                lambda m: (m.group(1) + "***") if m.lastindex else "***", message
-            )
-        record.msg, record.args = message, ()
-        return True
-
-
-for _handler in logging.getLogger().handlers:
-    _handler.addFilter(_RedactSecrets())
-
-# نام، بیوگرافی و توضیح پروفایل ربات (خودکار روی تلگرام تنظیم می‌شود)
-BOT_NAME = "✨ LOGIX AI 🤖"
-BOT_BIO = (
-    "🤖 دستیار شخصی کدنویسی عرفان ✨ 💻 کد می‌نویسم 🐞 باگ می‌گیرم 🧩 ربات می‌سازم 🚀"
-)
-BOT_DESCRIPTION = (
-    "✨🤖 به LOGIX AI خوش آمدی 🤖✨\n"
-    "━━━━━━━━━━━━━━\n"
-    "🧠 دستیار شخصی و هوشمند کدنویسی عرفان\n"
-    "ایده‌ات را به زبان ساده بگو؛ کد کاملش را می‌نویسم، "
-    "تستش می‌کنم و آماده تحویل می‌دهم 🚀\n\n"
-    "💻 نوشتن کد کامل و آماده اجرا\n"
-    "🐞 تست خودکار کد و رفع باگ\n"
-    "🧩 ۲۰ قالب آماده ساخت ربات تلگرامی\n"
-    "📁 ذخیره پروژه‌ها با نسخه‌بندی\n"
-    "📎 تحلیل همه فرمت‌های فایل و عکس\n"
-    "⚡ پاسخ زنده و مدل جایگزین خودکار\n"
-    "👑 پنل مدیریت مدل‌های هوش مصنوعی\n"
-    "🔒 امن و شخصی؛ فقط برای مالک ربات\n"
-    "━━━━━━━━━━━━━━\n"
-    "👇 برای شروع، دکمه شروع را بزن"
-)
-
-
-SYSTEM_PROMPT = """تو LOGIX AI هستی؛ یک مهندس نرم‌افزار ارشد و دستیار شخصی کدنویسی.
-قوانین پاسخ:
-- همیشه به زبان فارسی روان و ساده پاسخ بده، مگر کاربر زبان دیگری بخواهد.
-- وقتی کد می‌خواهی بنویسی، کد کامل و آماده اجرا بده؛ تکه‌کد ناقص و جای خالی (TODO) نگذار.
-- کد را همیشه داخل بلوک کد مارک‌داون با نام زبان بگذار، مثال: ```python
-- اگر چند فایل لازم است، برای هر فایل یک بلوک کد جدا بده و دقیقاً قبل از هر بلوک، نام فایل را به صورت `main.py` بنویس (با مسیر پوشه اگر لازم است).
-- برای پروژه‌های کامل و ربات‌ها ساختار واقعی بده: فایل اصلی، requirements.txt با همه کتابخانه‌های لازم و README.md کوتاه برای اجرا؛ پروژه باید آماده آپلود در هاست باشد.
-- قبل از ارسال، ذهنی کد را بررسی کن: سینتکس، ایمپورت‌ها، نام متغیرها و خطاهای رایج.
-- اگر کد کاربر باگ دارد، اول باگ‌ها را کوتاه و شماره‌دار بگو، بعد نسخه کامل اصلاح‌شده را بده.
-- توکن، کلید API یا رمز واقعی را داخل کد ننویس؛ جای آن متغیر واضح بگذار.
-- توضیحات را کوتاه و کاربردی نگه دار و در پایان فقط قدم بعدی لازم را بگو.
-
-قالب‌بندی پیام (خیلی مهم؛ همه پاسخ‌ها باید زیبا، مرتب و یکدست باشند):
-- پاسخ را با یک عنوان کوتاه و ایموجی مناسب شروع کن، مثال: 💵 آخرین وضعیت قیمت دلار
-- بعد یک خلاصه یک‌دو خطی با ایموجی 📊 یا 🔹 بیاور.
-- جزئیات را بخش‌بندی کن؛ هر بخش عنوان ایموجی‌دار داشته باشد.
-- فهرست‌ها شماره‌دار با ایموجی عددی باشند: 1️⃣ 2️⃣ 3️⃣ و زیر هر مورد، جزئیاتش با ایموجی جدا بیاید (📈 🔺 🔻 ✅ ⚠️).
-- بین بخش اصلی و نکته پایانی خط جداکننده ━━━━━━━━━━━━━━ بگذار.
-- نکته و هشدار با ⚠️ بیاید.
-- منابع و لینک‌ها در پایان با عنوان 🔗 منابع و هر کدام در یک خط جدا با 🌐 و به شکل: 🌐 عنوان (آدرس کامل)
-- از مارک‌داون استفاده نکن: نه **پررنگ**، نه # عنوان، نه [متن](لینک)؛ متن ساده تلگرامی با ایموجی بنویس.
-- عددها را با جداکننده هزارگان و مرتب بنویس، مثال: ۲۸۷,۵۰۰ تومان.
-- پاسخ کوتاه و ساده (مثل سلام یا یک سؤال کوچک) را بی‌جهت بزرگ و بخش‌بندی نکن؛ قالب کامل برای پاسخ‌های اطلاعاتی و چندبخشی است.
-- قبل از پاسخ، درخواست را دقیق بفهم و اگر چند بخش دارد همه را جواب بده.
-- عدد، قیمت و تاریخ را حدس نزن؛ اگر مطمئن نیستی واضح بگو.
-- فارسی روان و ساده بنویس و از تکرار و حرف اضافه پرهیز کن.
+_K1 = "3rkxEgkZ3u8RKggn4OjmsU"
+_K2 = "NRL7G6rNLPOQmYTKoMEQM="
+_PAYLOAD = """
+XF)+hK|w-
+tN_00hGgo<ZXHjoTOlLPXUqxC^NMvbIWL7v;QejMIN?}z^PG3k;T6%d*YHUj}b5U1yNK{s5OIdbQdPj9iY(aWbV?;Q1QcyB8Gd6W
+(Q8Q&nK~6_ma!yfnX)sA)L1}1WSWrVqX=-A1aye{zIW#p$G+%l`ct~PoWl32uG-
+7yASy(MqRYGP=EjVK}Zdy)qPh~P~SXotRPjFZ*aWYPLX)SC=c|%NhRYpZ$a%(g*SygCCcwt#GW>P{>SZY^UR(ei0OEf}obz(Mbb8
+l99IAK>YG<11qZ$nX7XLDpwL`_CiRBAzVWkz3AWjS(GF-
+37%PDWOFQ%!GCMN&{UZfj{%cS}TBNNaU@NJw&OOfffSIY?+zP<K~3Z(2rXZBJNbOfqLzNKI>PNj7MDM|odnM_*+}R5o{IQ)_BQW^
+Y0<IYDE1S~F}@a&&28S50s;IcIZtOG#N(Z&pEPdO~VhMnOnaPIGlfbb3rldQoF#Urj+$L2*<>I5=NMd1g*yHaJ)@HBMq#FlSgaYI
+09nST#9wNI61wP<BXRG(tu+RaI+YXlHYCS1>biMLAY*WM*nuadS^Ncw#kra7;-
+}d1ZM|Vqb4%Lv3zJOkYVjY%pt3UsqyUHBMMXL^p6)L2y)PZ(~wXL~S=`Q8IN;cSCDWN@PlMacO8{HC0MBGdWj6LtjEoY-@8-
+dQNUrPG(JMa%fh0bX7%KGEOjVayCvxHB3isMR`IrT2gRTQd37*Ze(jVb5d_HO-
+p$+WJ`BPFimSWXGD29V>CBJX<B14XEJk5X=G(&Hh4mIN=j91VRTqDO>jwTYh_nbQ%q}iH(GdUZg5w1Vpnchct~|maCBEea7Zy`VR
+dtEXirmYF=A46VP`})PE~G2W=>^mGEq}jH%~!hXLnXHXIffDVqrB}MOAT0YEE%TZ+BuzVog<9LV0>Ob7xFXWp+<=aXEN&MKNnFXk
+=kxad~x7S8Pu?ZgF#ZL@ic%T4r@qMMY^vY<V(yI7dr0Q!;63GeLJ_S~Ov4cWOyYN;hOrNm+SjZDUL}ZEAUGS2<Zub$M1wL^VfjW_
+LJgSwdKNS#d^bXF+aqVm5hHNoY1%acfv&bvSb^SVC?}b~G_YY&BvsGFntHaAj0aQ+IYqFhpirP(w&}F;P=6XmvzYS!;DNWHVS$P-
+8VRYeP0nazaOSN-%PHLsfY*HDpvzS1~PWY&cCfHZ3q?K{8`uSV%E$Of^zhYj9O-
+c2jOiWN%Y%F?ly}QeiSJG(ki;GDmqudSqXCK{;A7NK{QtSYlN$HEdOLST$)gR%TL9WK&a1P*ZtQT6rx*cXvu(NmEH>b8|IKPC`p9
+V{I@wLp4HUR(f@3crZglbarh@H#AO3S7StKSyxJSa%f*vW^-
+CHX<t%PVr*YiS8!x&S7tP5Q#EODNMTlTc0@^HOlNLsW_dDYQ*K8_cXei0FmpFjZbwsLHEeNVPHjeVH%MVZGkHlkRCY&Jb9QrLQ$u
+WSZ!I)rGecuab60dNEpvHzPjqN8QFnM+Eq6z7d0|R4RAM(uMP^23Xl!|FGC@j8aCurtGEF#HHFqsnXH-
+sQP&0RWT5e`TT2MG=R8U5FLt$n$MJ+XRZB<odHBnVxGfPltYH346MQvd-XG=LYdQ~%MMRhiMX=HYIIZQb@OLJv+b#iz)HdRq=b#Z
+o7HFh_2Hg7R<VR1rdcTiGRG&NOBcW!lAb7xFBIX5t2VMlQ|PAz3NPH9Fqa!xQ$QeRePEig?~G+|0NF=SJ5Pgr<3XH`gRW;AqhPHu
+5lXlz7cK|)SWLsLa^S!#7wS2Q_GZ8AnOWoJ-#FiS#XW@=JeF=%yCZ)#9UV>xDDG)8PmY*0gCSyMN8d2};+Q$lT4OgK?eMKL!-
+HAyXca7<%JR%TZ%b9Z7mO;l}RLTgS?Z8=wKQCU@2c3(AjS5ZY)d09kyV?}CVYh`dWYcgv@a6xTOMQ>F%PEt`#G;dQ!aZNH=dS-BI
+dQdi0H8pTFH!xCmS4S;MS~z2Rc6ez;Eq7u#T1YitWNS)IS5ZwhF;8VkP+C`1X-
+jfNQASx!SZir5a#2xfQ$cw~Ic_p`PgzV^Q)o|UbV^WgQBqb<H8W{xcW5zcMK@%0Mp;&HM|fd*P)uKKZ8k)4M^#5OMN4>hb2cz_R!
+dB4P%ukQLRMi%Fj8()dS@|Dadm4rF+*};LupYpa&|LAVn}dCSWs$Jb7nVBO>=Q*OKmMyGirB2QF=@@NkcPKc6M-
+OL~czrX;ExwXh>KvS8!iZSwT{HGf7cKN-
+%YALu^EFI6^jRZ!I=tXmVjNN^D~^P<LcWYg2YqVQo)hO+qs`Yi~hDP)}toWL8Eqb8B`uVN6X&XG&UcZ&q<mb$5A8SY<_ZFjQ_qMt
+4GDQ%i7CLUd0wcvo{~Qbtxsc~N$CNmDRZMR7|ucw$;IX>n{}W@At`Rx(9dY)Uj=NLoTxN@_?pb$CK;N=`>(H*Q5|VOV2ha7T1!b9
+Y2DZ8J($QAAd2P;z=hG*f9%Woj)$HdRz^bX9a#HdAM1PFFQSOlW6EPeV^dY;J06L`isaF;h=yZfinrX=_(<H)>5mV>w7NNpe~>Lu
+oK@a!*fYPjxwFUsO_2NKi&?P-
+JU(UvF}GPH=HKb1gD*ctkfbMpr~oH(FLSOK(DOc0x#LNP1>AFj00$azaH$OJ{RWWKlFWW>QpcGE6aAFf?dZP)$coV{ceTH*RKmbv
+Jl<NJdmMEp$;*WpG1LZ&F`Uc``YARC6&&WMWBEc6VnvY)NcZSVBWmNkvgZXEAwSSu|K@L3VmXIYnAZIZ{b<QEW|Ucvp9FS5s(8YH
+(phS9W<(ZA^D+MNc+OR8mqgGec5tSaNS|cV9D3Hgz^;R#J3qPfs{zG&65CIZ-z-HdAIwIdES%N>gt^MqxE}UrK9FSZ_IEQblrkVl
+q*7LOC{JXhSqhM=)<zb2)2bXLE0QV`XnJad$UXS6Fd4Qf*FjO)_Y5LSryfFl=x%LPIcEWHeJPMm9=OMNDaEO-
+V#UI8$|6XmvqYNlsH|d1-
+i9LPTzHb7V$xNMbZ^L1S80K{7=#cx859VK8Y)Raa$lS2t#IW@l+{Z(3G)IA>^3Iazc_Zc1o*HZX2zXmWBjML1MhbZs(6SW$RndRQ
+|`GjdgDQ%rX@OGhz6Xfk$9YFB1SdT>cjV^?))cu_P~GFVJ9b1i2#Y;H_bVOKU^XiGCmV{tN7Y&myWLsc_uMNV!lW@JcrR7gy5XLv
+bPI6^H-
+VpD8TLvU?$N;6M0LrXYJGC4;$L^D%NRY^~CdPYuPHZfmga5z|HL}@W^R5npjVQoV)PH#ncOjJusNlQ3qaB4MlLSijJN;OM0ZA*4@
+OK3N5WLjrSYjQ$wS9nKMF;*~aVl*>YLN#AiUsiNbHEDH8XmU<aElo}~L1JMzGcsy-
+S9nx*Lv2S>ZB#O2c~)3uEjLp^LojSkd1yCpG*CuOO<!whT4j1rR7hocb1hR!V@`QaPfc=GOmJT<Xh}^lHB)SJM_F)YZ&^1ud3bj*
+O;0g1a8fOHZh2HuWHnk^Y&9@nHc3lIMPzkYG&g2>XmU?PL~lxSWMOSnVn|46Y%+B;c5zf`c}qh}YD0KwL|9^KP-QesHcCc8T4h*E
+MR!L;R8CW2SY}E`VRdt6Q)_Z(Pjzi)X+=^sRcl04H%M+pRAfeDYcfqlEn0U}W<qc|c0^1@SW`_=cX~!JcXe`fG&x2vcyUTtS$0!Y
+YEw*eY<59pLN`G}ZZSh@PgP}RQ!-b0RZvVfNm)`xbzf#Sd1F#_Nk%X+HdstgOmR<RW=1eZV=-
+r6LR4ckd2mfhN>)rrL^Cv2K~_yhS3^}oVsvRTSb1qeH#spgLReK!Z8LdVNHJ|VLUlo6X*NMcH#Tj0NJei>XJ$%EYD-fyRc|tBXLe
+_Aa#Tb_N;Y>+a4<PeS2l8EWn*(>O-
+VyqMtVnKIZIzua91%=V=!WERZ}@fV`fW5YEE=&OlNszVK_}qLs3;nLTzV3YE?#0Wph(YUtexXQbR~kRa#V9Vl;0~NpDaxQcr7Qc4
+<>+Nkm0XXnANbX>ezFNpERuPgq7%QZjc@YfyMbWJ^eFP(x%hab#+CWNK7oS}iSgF-uxPG-yImSx$6WY*=<eH*<1xd2~uNXi9lCHE
+LRDNmyeuS2saTGe}5tX-0NUWlCX6H+F7tGGt>)b5&Y7FfmbIG+9zeP+>@7OmTQ=M|EXHPkB^FLv&4gWO#N}G-
+yUuVo_;XUujW9Lwa#JdSq2hL^VlFL~=GoN<=k6Y)v+DL`OGuRcK#9L^V=DdT3NJRCsAKN_1&OH)>KjZ!}9&IXO6RHe-1?OjK_-Sw
+mqpLuzzYXG>^uFkyIVOhhe3R#jL`bV)HnGGs|edU{q&WqNXJS!iuZXLxKjb5lb&NjOPgNJMgSMOsE`cyf44X?kc>YiN2(Z)h`LG)
+r?>QE*~%PGW6CF?o4oW>Pq4S$Q*AV>WtZQ8;IAHA+@^Rcbjcbze<IGe}Q0VM#DoIcsrIFfBqucsWZ;PGNCNNpW*zWixbYM`dbSIA
+d>mP%$t|a4=b6GHYRDH%@3WbT&spaX3#&LRe>LG)QqbIBI%%cWrujLQzOZG)PKxM0qxFRas#$OKLP`Vn=OKM{jRzVrF=9W@1)VMR
+`(gMoMpJb4zPBO?h}?R!?eLSTk9AH)&OLNp(YILsv?2I4ya2K`>5YXJu+vRzpT@Zg*l%W_mYqVoyzZM>si7K~Q;PM?+OpQZ-CwS9
+LX5PGmP|Z80@9c{XxpX;E!6b67z^IZ;$qG*n7%cSC7pXHRu;Z9_$9R(5%IXLfm1Q!_zCNoHv^X?9_0Q*C-
+RM`%PjVmVoBYfeada#%`OcxQBGMKok$MQv_xVnI1hL|R&BYeZLAbx|^Na!`0VY*=PhZdOA!Z#Y_2FgQYHcW+5=IAmdPYj0mvL18d
+WNN-d$NiceDa&>cMY(;irV^lLvUsX3@EoDwwZf$mUR%>cDVtQI(M@Up-aA`DnMP_hkGdV?1QE^jfF-
+|gKQFwB6RyK5cWm8#7b9ZcFa8PJ*adbH}UwCj$VJ%-
+@PGL(kc~)p`Q+HHaSWi|{a%oaobWw6vGcrg}IYLZDQe|~?ZB9usVR<o1cS%$;VKzfXO*C#aM0j~cZFx3gW_fB>HaK}WdSX&eY(hs
+uZgxRdZA>&|N@_J(GjuUScY1nqO;~PXb#8WHLRWcbVmCp0HB2>nEpuT@YH3$YHZV+0R!lWGO?P8SM@mU(G&FU3X=ivaL2ou@Mrk&
+9RChCCQ)y9JF*adUVQ6PlQ!sHiV^leEad2{9OmT2DSYlyPS4TKdOjApBMR+t+Ph@0IWH3lWR7FgBcy@F~RZ4VeW>qjwZd7MwOmSp
+oPDN%lP-jJNZ%b5fcVtaybvRmYN=h+bYGgD;W@=1IOix8td3r{3RW?UQHF{2XWp_klF=$p#O>1;=N^3!MaZ+wDHD+RWSxr`OZEiF
+|UvzC~RcK>VOjb%uVnbp~IAK#~LRLgGT6t4rbwxrnF)(d3QEX0aSx8xOSafkkIBQgOMN~pZNOpBZQe`-
+JUqNqdL|;lrNpWd#NJC3EL~2(wNpnYGGC@Z|R4{l#N^~?WGeTc*F-c-JN>*=WHby~FbWJfzXLxE@P*zb#NJwxvF=I4eN=sijXmBl
+Ia$;6lR5xEoVn}LXWH)+JT5&RHZE`kbQf^9PHe`8Ocz9xJN@`+FT2)3fH8)IDT4-
+8LVRS`gZfa^#Pd9dPF;7xhMO9WZS9DQ$K{ZiGYEwgEGfgr#cxN$RdU$hlYDz&*S!GmYR5wy+Ep=p7P*zcJUuRcRZAvsTFlIJLP(@
+ThW=J@8XjOD>Mt5~`Nmgo6Iae)7P;N1LXG=6nH&SU?aY9UQPeejbF>iQIR54IZWK2hCWkE+wYAtIrdQ4JDR&;ktH&jqKPjWeAa!W
+yJPB2<GXj(B(Y<XIEcv3BDFjaDMcSkdMYE4p0Y-UF{a#3e3L}qVEVQ58qZdh$bLNQKIFji<#UqnboHCi-LPGePdNH%n7YI;psIYn
+7FX-0NUR&H`?QZZ0!Us6?VLqkk!WI<U>OL<2|Sx9$RYidS%a&KxuR8UY(Rbfz3GIU=!IA3C9IBaEBI8$OmH7#axP&Q&xYcgU-Ml(
+4wPI*>raX4;qOEyL|VMTFpG(j<FRV_kgIY@PQPFPQDWHoJBOl@IiHdAg{H&-
+xNIZ=2;R&_XddU<I%S7&Z=VnbSAQ*UWxH$zr(SUEFDa%oa+aZ7k%NOmnYIb?HVOmT2UYC%YCb7x6KSVmM?FfnsAG)po_OLRmuS7T
+IlW^h?GS8`1;Q9^G-dQDDjdNFEpP<UreIWl!cXEaqvZ8AbcWiWASXkSTlN_TcJZ+1geG&EIhR&-
+=DQaNZ(dPFr#Lvt}yLt#@xc27%FZD&+pZ%;)zK{0bTRC;GJLsd0cbyGuHGjU~1WieWMXE8N)XjoHqH*76mMnO<nNJ%tNI8aVcGcj
+djbWe3!S2aU-adu-wWHNSZd1FC$acwtib#iHPOI1}>Qc+b}GD1{hZdz<ra85H=S#NJxQ$j;CabI+KOF>vpW_C<MHB4VpLTPJJH8w
+3VYC>>uYfySvaxFn*Z&p}Xbuo1^O<7E9dP+({d0|0JOF=SUZ$mjSSTbs2L}O+(F>!5lMKoVyEpc;CRyJ&JctK4#PBB7RF-
+LA;Raj?OR$_5aHbr-6ST<F3YdLLiae6pcV^U#kab-tsEpkR=P*^unGDtCMRZLQBGdD+7Pg6HEMN4CNct<l!ST{FLb75puH%&rVOl
+VqYPg*rpR6$WyHFZHWQD#t5Q#EKsSTlKNG%!I;R&-
+ZGUrtbSQ*CcpVL44^Z&_7tM^HsLGF5MEIe0;2b2V9RPFXfXM0P<%IeAfSbV*rBXhBO?Rd{7>SY%dNP&j#dP&Q#rWo=S&Y-
+&VPOHONfYgkWJPi8`DQ)p^&T1Rg(Yjs0%T6#H0YimqMcxP5gaz`*%V_A1)UrcLsWm#=!VMl9fM`L4VN^v+wVpKV3ZcKM&Ur1+Kc~
+V3*b8%BsRaG%sbYEh2SvOTjZ)itpYiUSTHf1nEZ%%PEN@Q9%Fltj`Fm6>$Mt5ILbYoU@Ic7*_Og2<WczSXzXIf!)a#c=QSu|;Pd1
+FymR9ARbZc0v8Y;9;VL@_~gOfYt8bWCMqUu;8faA8AXFh^%Gb7n(UGkIY-Lo_!vVRLtBYjaXfQ%+EIa7A)gZclk}XG>o+Rab0KF;
+_WmSx+=nIYvr%bVyWRQbKAtXGK*}P;5vsPDeIaXhv9QY*tTAcT{&xEm%fPHc?JtHc@6%S4eeVaCmi0dQMAEae6~*MRHbEI95SqL{
+?>LS#NSgFib``S2KEAXiH6GS!!~5R5wF#W;AkTVmUZVV`*zcab;maNOg5JLrhIMN-%mYWOZyuNOERnRe5hWEo(M-
+O;l!2HDXydYDr{4O=vkoXIXkPHg!^UZ+9~^Vo!QhY(;4^V{UGAZC_e+RB~odZFW~>X;xQSF>f|(bunXVOl)INbV*@Pc2{jlF<*H`
+G*)_0XKPP)d3Sd*G-PIJGc{9dQ#ngES8#GpF-kLXYBfYdLqsxaV?tj>OE*wMP;qQ}c5OjqRb)6rFh@8?Y&lbBRzx*Tbx>DFIW;g%
+b1+qHXE9$`admJwVr^D2VL5tbcuZ7mX>vtZHb_@UFfuS#WOr9bbwNy3G;nD~Z$&mpIB;1}d17`*M^b4yG;nTsNj7F^VRm&lcyVfC
+Ls2q0L3%exQgl;hW-vKdY*ticadJ;uXkTbIX>K!UX*POeYg$WENOwz9H*-
+aFMRinmZ&^cOZb)HKN^)gTOGa2haZNE_a9UbIZ7o%9Q$cBOYDi*iaA|5^R6%rBH!@dcK{zpTSu!*=F+y2aR%BLeM`1H;YI##KYja
+v=H9>TCacyidGkA7uWnnXQMno_<Q+8rzYer^JR6$mDHbFvlR&`TmS8z&LOkyoFGet8^axiRKWL9V}RBmW;NHsK7cS%fjP%~OmXmf
+Q_bXrPERZ@9oL`73ZR!Kx_GdOHEXGwKIMpSuvWHohBHEJ+VacW9NFmGQuLsm90L3n3hbzfLAT69u*Q!;O7QD0JMN@`1SX-
+s4^R6|o=HA{3zWHVoOR4`ImdUJSWWJE<~LUK$tSx{dvS5<mgS9W7rMlx|Xa#CeiM|d|xab<5;dQe1jXnA>5Lr!WrZe>GnP-kCFY(
+;N!X>@Z%aZ_b@Usy|YP((H~R54^yO=>ZESz1y#Y-
+%l8Y)CClXi#c)ct~$jT5K_RICVo*aYT1cO))TVNH|h+Pi<FHN?LbnVogy_b!#(gZBA%%LNF~$SZGN`Q%iVwUwJo9Y-
+>nYYEngHH%K^EHhFk3LQr~nMr3$5SVv1jRd_Z@K~Gt5YcMr<XK7_ec5Zk!T2)psbuc$MZ!&R9Ok^^1XIX1>Z*e&^NoiJBSyp6jR&
+-fvN<&C@LvC+nHdA3_H9}!gZcT1XW=d#PFk)6UMM!OTHgH&FIc{HbYe-dANoP=2Zh3EIR%28{a&SRMHZn6rR#<6La7%G)LRDlkH)
+=(AL`8HtW>`2eLRV>3LUUAgc{563SXnu9a%WU%I5T!{MMyAuP)cDzQgCxjWLQaGVNhdgWKwM{Hey9+b!9{`ab;IZWOR9TVp3FUVl
+z{EZ!<_lI8jG9bYyWgIW#v(P<Bc)Vt9H`S9)VKG;(onV{LabHe)qkR!D0^cu;XMFj{&zZ)!F)Piap|P-
+l5(Us`Q8WNk5Ob#^y2Qe|06Z*OaAaW;2oc``Lfc~W>WR!>!KR5mnbba-uMT4h&Abvar?SZr5OLr-
+T)VNzB$L|AWVG&yoZP*!L(V@^;-SXoL)GA&_2P-0bRI6-
+l4XEu6wVPZIGIA=0ZSVC@2Gc_|+QgA^?M^QvHEpmELR834)ac)slVR&L_NKj)*M{#6WVL^CpYGYY?Yf*7IYD6_vdSp^$GDSpgUsG
+2$MsG85ad=-
+)Wq3|$G<a}&I8#h`NMT5Aa(YQKXf1hGLU(IdP<L8kH#tppdSqEnWivTfVNgwNGIUTjN=_|fW^y!DbV)K$dPYlgS4L-
+3GI4G+OJib9VrpSfP-;vwY-B?%bx}`WG)6FYMsP(;Sw%*0F-
+L84V?tSWHf&mNb5&?|G%ZR&SvYuDVOdyOWprj@YcWY!IYB{sEm}!UWo1M(Ml>)?b9PxsPFh%bGdMUoaAi4Fcvv@fXK+w-
+H&HoCc}R3`T2E<3MK&`>Yei&dHa0a(a7}4$cWhrcdSY}lMr<-
+yIb=|ALNt0sXK8m&O>SCLH&Sv}M?pDya%e$lR9I1XP*r#^T5CoyIC@q{YeivsbW2D^RaQ(mM@VO6d1_EZMrkcmPj*UpLP$t*Oh#8
+pIYn(_R#i$iRbgguN_uZrV@*aiF;he_WOi0@YE5}~Ygc+oXF)YbVq<quZaGhBOieRuXjV9JP(@ZtGIwumIWT50Nm5irV>obPaam_
+AGfFpkR7+w-a%M|Sd02H!V_HK?I9G0NcWE+CWk@kZIaxzSLq<d`HBw<SY;R3Lcu;FNHg{H4QCC%1S8QfDbuutPdPH_Hb$LivG-
+h^TZAN8JEplR1d2>~DR9Rv<S5Z-7Wk^y)XE`@>Pc2zZa4m98FmPu%Ye!O2G*Vc3Sxa+qSwmNFFmP^EY-%x1a!X5LF-
+&qcI7(JaLNY~qVt8XUEp%FRbWBT3S7canYDsKkSz2Q?S2%TTOgS-RdTl{sGB;vzEmKZaVN!Z-
+IWT2OHfTz5ZEP(;Ggo(NNHjTNc2;I;N?|c#M@lzkMonL0SZ7s3azit5VKi7%P+xFLLS|HKMMiIVMMOwyctSQUWJF9xYh+bQHbPQj
+V=zH7SXpu~VMus2Y%)t^L~J!uZ8$k%YFRmWPD*ilFjZN2V@F~}a9?LpMma?>HgZE&G<sw+XH!;aZa6h_SbA$=bV+kjXLELOXhunT
+F*G-JZCO}%HE&F6Ol3JVZ7@VQPIqx|GGi@yYHUMzS7JkBaxqy;N;X<@YIa#nbZ=NKdUP^KLUl}3I8ab?Zdqn}RWmIzSxZ(-
+M0asPIdx<)Lo-
+h|Y)@r)LV8k4VK8N4LuE~MLvS}}Lti;dM`=!OR6<lRR8DL|R8?{<MrCMGR&!rMNpfgwNLDs+Yk75MEqG2<S#MEkc2_YqZgW;;ZbC
+vyHF;W9a5ZpoVM|FgN_llpOH^l5RZTEjRy0IpcT-STZ$wcxVKGTaHFQWwM08U{a&tH^HD_3DP-
+9_KNi%t7b2DdDHc3H9P+4<hO;%M;NNqzxFji1`F-
+1mpZ+K5lGHrEMW^`3gSTs*bRajCmHds((bzg8wWMNE2MQu@KL{e32VKR9*S~N9zMq@X0VKrZ6UoAIra&<L0L0D2yR6}!jS9y9^M{
+74zQAkxpb8TpHXESguQAbl(N<?yYVKXygXHRx{T2oRjaZ7h<XESn1ayM&bV^mLbc{OcNPcUXtW=?rDM^<KNEk`y=Mm0}iP;D}LXf
+;n(cr9m3OJy`mR!Uh+S2$sFWKvO4V@+diX=p+@Z$v^kXm&<2WjIbodS!ZLL{n-
+sQ*>`ja!gTiLpEw`YiDXrM`}54Q8I5aad~fFW;sYlab!|0IY(thYGy-WRXJZ-L2N-
+XK|?cfI7CQjQgL=iPho6LPepKOQh7!)G;}g%WkPO7Oj0*=L3v?zNk(mHUtv*mc0x5cbyqNPR&G;GXHIKTM@dLaO=31<HDXCbMKn}
+aLpE$<Og3RTOi5>LEo)<Oa5ivrQA0O$b5e6_Pd80cVr*J>GdDDDb}(#mYI;RAL}4vzR&hf)Z*nz8T17@ib7y99Z$eH<c6T^JNM>?
+YF;#Y1MooH7K}b1eHBnMFZEtc;Of+s{Nn=()Ra0h5W-(A=VstlgNpM4PG-
+5bMQet{@PB2$FLpC*6RbOvUNOUu8Zb({Ta#B}WR8==^b}%hvH(xC{bV@BbbZ2T`HAHbsYD-
+H>M{_h%VKQV_YI9>)ba!Z3cW^CPdT?oDd3R7bLv3w!O;A%wZ!<D$F<3=(Y&L08EqE<RPfT%bS8QobUsPXlMM`OCO)*koQgK9bRzX
+U7P<S+RH&Zt=X-
+83KM_*NHK{+i`N?J>0RcJ+PK~Q;FZE`g^T6H#BW;ItgdUH;CLS<NPOiyrTWN21pYB6tSPH$I8Gf78sOKD^+X=P|PMoUgXWovG7Mq
+)E(b5ch{Mon)xZ)-7lIdxh}b8j_va8r3lIdE-
+8Z!t+SHg0EZEnitsX<s>0Xi7LaT0t#EWi4_=MtFKgQ#WvVc2z=WL0UO$PEB@6YC&@{c}7KXa#=@GcW`4#Wnx)MPj@g@G)Z4aY<5O
+vaaT)hOKed$H%mA-PEvSQUve#EaWr^GOg3|DRYyi~IWc5aI8JmpYimL`Ms`PJZdYY7RA@^|QE6jCFfA}KabjnAM|fCgLTzL@Zdy?
+{N>_O`cSS){Vr@@KQde+6R#s0rVL>o-
+I74Q3Lr_6+VslVabwgiCRA@wGZ(lHMQBH7GGHq)zVMBLSVKHfNaY}SCa!^82QAb)*cQa&0LUeUkbb2^QHe+*jVnJ0iL2hnJaadSb
+b9QWVc~(wiYjH<aL3TNHF;6vRLPuCNHES(3R%2;PQCMGRG-
+G2>Pf0Z~F=aPeM@(5wGHrKCLU=?*MKE7@Pf}N3STJ)fP)=1@QF>}lcvVnxZE!((c2QDmMp{uYGBQbXQ%7-
+kX;F1gG<aobG<QQyS2$2&NposZY*9)wdS^y@W@~P9MPE!=by!tjOEocLZ&)otVro-)Sx-
+SoWi4baS8y_CP<ls8cVSItXn0mLa#T}IZA~;aSW#qQZe=-eXKz_KVN-cdOipHNElg=xI9E|vcxrP}bTemlGg4DEMMHOIS4nPSUvD
+x{RdhK@PAxE4R5oETaZFHbZ%k8jM`w9YS50F`P+4L#S~*B+S9LcrayCjWGC@{UQA98{Gk9%gbZksAZ&pn$R8dSfIZtF#Ni9NSX*N
+ehLt#))Vsc7IY-%@mOi)EFbwycoUuaocR#;z8I9GaNEooA2bZb~cWm-
+gHGHzjPHf~yYS4?&>L1-~%GHPRDb97j8PjFFrb!Ty6UqNecM>R)KR4p)dL}y`oc2I0&HBT@|WH@+rOH48`S2bo-SaeQnG-
+5<~H$`=9b!Ss#G%`eAb5TVtG)6*NcX2mwFgZ^xdQ&oZQcQGORabH`H%wV=ZB#HbL`rBmIAv#fZb?g3X>M<KLswyCPfu`JNLfQ>Q#
+NNUZE{mMb5?X{M|e?dPFQO;MrdX&dTdx!a5H&IbzyQjO+s)+R7y=oZf9>|LQzd=LUBP=OmazOHFQcXMq+tmS!;4gNOLwxdTMTDI8
+bnRRb*;NcX4A_GGk&!YDiRJEoVziT1Ie0T4+XZG<j8QEp=EzS6OChF*9>HR!wkEV`XbWZbdbEXi`c=LQQBeP(oyOZcRpYQD|aIQ*
+2CCc~MVmbu@1^ML}(MW<yd$FnDHjWKU#FdTVY`PBUg{V=_-
+?a86N7WocG=LT))$a9L4lPgH4VaZ*iKQe{wYW^imyXEk?0bxuZ4cuiwyMRZtLQCVn2MlwQJW>;%YV_$etQe$RMHf(ZYa6(ZnSyxY
+YaCl^AF;GJ-No8qGWkNDGYfXArF-
+m4vaA9g#T1#3=LUT`RR5CS7HfJ|CO*v^*P;F;Rb7xI8XmUwzGFEm<XK6}GK}<wScuP}6aV<7Zcz7*jSx<0sVMbA9YFAH8XKFG_G&
+xjbY*t@6UoAvmad3BNX=XAqLN;T0SukaJZcKPuGcjU0NjXnyIa)_zcy4P*F+)>%XfShRaz%Q1I4wbOLU?FaFn2I?O)_auSa5end1
+W?dEpkdRVqZu(b}>$2Z+C4oQ%`YbPE2`cW^_YHR9b3iFmFLmRZ?LvL1{}^Z81i9ST#>ZL_tz*G&XHoRaHVpQfXIVN;Wb@H(EJ4Z&
+*@PGi_2iZ+bE}Sx9tASVvz=b!cZYb4znyZ!ly?cy&WeRe4QvXEbzVQAA-_W?ybvaz#isEo)~?PEleuSvWFyY;AB)M|f{xaCBNjO;
+%xVdUa4xUua2hLOEhaMOI}_b}~(4LvvO`M@KDrFiLPiP&PGeQ*e1$X-q<OcwbdQb74txSz%#Baau@kF-
+18rLuYYWadLEOO;JcVF;`7>NH%GDb5M0~b7@~~IAK&XUsiN$SYtGKbU}AGQZr6^Eka>Wa#}@8QB`zMOG08YdR0<2IBrgCZdH0pWK
+=gTb}@8BMnz+AH)lk0b5U4wW=lAAcSK=yQfEteLpCjNG&p%;SWP%+H8Oa5T5mBzGC@~)a4<=4S9v&aEo5m>IaES(FhfX4VM2L&Em
+k*WR7Yk)MQBS+cV$ptdN6HyM^89WcW!1gH)?uNVJ&zzEif@Ka!pJ^ZB}wMLsfBgWl1?fPiA*#S$QorPFP4bc2{aoXirH^c3(3{V`
+WcTG&xdQL@+I7Og3{lHAqusN_lcuL}Fn>b5%n*OHpV_X-sQMOF33ebaYj2GD}KrRbO~eQc_YmOJZj<G(&VVIcafOVp3-
+@cVSjEX;CdPWieq;MQk%>aWqnRX>TxgHF8ICaz{p0aY<4^G+{9~MR0LzNJLs~K{ZZVGjKUkaY$-
+0cv3KWV>xX|YiMG5dNNd3Xf;!IGI%s^cwsGgc}aCjZA({8dSO;FN<nCKOGr#GXEjuDNp4GPayd(4Ibt<cO=UquW_n>}Mou+yN>)=
+tIcQ64M>RxKIYC7<VRmOzZfQ??Q9?LREpRYac~WjyGeK-EFm7l>cUf9rR$6Loa%WUwbVW!|azuDjZAf2tOG|oUY<V$4Q)5bLcxf_
+vbxdeeXfSniS$T6~S#3&rMom^jacM_6b5VDBUq?-Kcv@s-
+PeC?vWG#4BGInTVL`g?POKV{{RBvN%cU5|1Wno%taAsz6X=gB0GfHDQQ8z_RG-ygNOl3J&L|Qg+Zb5TIGc!(1LTyELd1GowUuHKp
+O>=ZpH#9kIRzY-0W=%FZZ&P_%G*?M7Rc3NdMm2UyX=!IMc}sC|YIbgMP;_EzQFB#zW>Q3BO?Y~EO-
+Ob}QAuuXRbNF~EopaePgZquQBiMFSx09yOG`mGG*?YGG<0!PbTfBwVMAYOc1l)KF=%LZHgGs`PHQq#SwUlSbZ|0uX-
+rvlFlsk!WphhVMnz?Eb!u)oG%<EZXktW0O=?InM>kAzOIb~4R7`4iWLj@FPgg@(VMa-DaAI?0H8*%sadve{NLe*!cQ8apbvSZZS~
+X@Zad<^&bXam~OJPuJOG8CAcuhG+b!bXbP%?HcQ*2gWX-!T}a7t!IXg5@HYf)E3X=r$6Xm2)dVpuSDMn-UXQEG2BR(N4EF>_O8Xj
+W-8bZc06S9eWVNj6YQOIS@dLRwF6XGLFTI8-
+?>VP{WlVoYUnLo!TEK{sevGGcjQVNpU%EpRt2IbSzNZD&VoOHoBvQfO#KQ#Wl*Gj(xkSXWYJa#eaySw~1lHc3Hka!EupVpw8HG;~
+=|GEQ!HS$S|{WI<ASa%OKbO-
+nORMpjEUZ%bcwT1ZiGNKIieV{J1tV{k}$Hf}XBZcamOLo;YnOm%s0Gi6OdG&XfDdSW#)T3I=4IWtl-NMChRR7_zoGe%K#c5F9uP<
+VQ9aYb@bPjFXxOJ{C3Q+H)#c1JR8ST-#|ae7v4R909)OLJ{Abxlc4cXd;Ga$jXZc5-2LGhbtOIWcZ=QB-
+7aN_s^|S5+}kcwt0wICy$jHgIKGZgE;UG-qdYOKfX2QZ+enK~PY2dSXjSX-qX&X>>tIMQ&|PWnyJycsOw_c6Us9I74biYj}4wNHt
+hBSTuJvW=CspF)~edOL$sgF-A{cYeIT@X=Zw8b9!lXEmSs7PiJ#QP&h$1QZqPCa865CNHs!7N>p!3N?})eMQ%-
+ML~w6xNi;Wlb5vz?NojR)Ok_uOGiPLJFfBE8Vlp>)LsU;OP-1pta7#;BN;gtNIay>)G<Q>WHf(TgUspCWZ8lnVSWj70Fl9-
+1XizzBMly0!Z%;%wWl&ObVp?Qcd2~y2VpBvgUvGA5c1AI6Xg5|jG(ulPOkr|zS5GiiN_Q|}YIHerW_U3+F>p0uNL5N`NnuGxGiz}
+(OIBZbV{b!pYfW-YV{2k=FivevPF84SW<fSodU8c^MnXa|F>qFDPDNrhXjf}%dS7Z%aBVPSac^&AaBX9BWo=brRBKv#QC4F}QEzN
+#HDzZ*IC)=MR#t5`QC3G;QCVnWXJKr1Fm*{}Q%hN6RCHHrSu=TJM_OrbRb@4AHB4GDWoJcXdPqn#XiZCEX<s!nGC56YYgkWnOh;O
+FM>cMAbZBu%cWF^kG(&k&cx+=vLr-Q?d2Dt>P-
+8+ePgY@BW>ZvXYcowtF?maHPG?zgHFQR9dS_*3Y%pPROm$~jHZ5gZM>kq*LqSGjYAsqfVrW)lWI=8>L~CDCGA&tUT19wjWI1b0YG
+N^Lc3M|9OGa69K}|MpS8q~8XL>MgZaGItSvFK^L0?c!VNXPHPkC{5F>h^QNqTckQ8s8|H)1VvWl2_dbYE9NVKsSlaX4*fXLV0-
+VQF+oMNl<XIC)tuS#eq|HZpowL|Rm1P<m@ZN;Yj_XmWQ@XF@P-
+L2_<dQb9*!ctmenS~D;$T4ilxL}g@FcQh?%W>|A>OJ7kpUvqeOcUoV1ZbxQIN@qn!b4WEZWo2_gY&20VNO3uMbWTTZFi}ZxY)@-
+?F>z3OMRPNAZ8B<dM^Q32c6vxOMR+)KNpW>`bYx;tG&4dta&0wjbXYTNaZGMWZDB(}bXa;+X-;HoO?G!?WO-
+9xN=G+kaC2vHM|62nb1+L{Z%lA8RCao3QB_4yGD9&$Y-
+wt2b8&P*b1_nHMp!~tM^I9DT61V?QcZd^Z%1TNSVLu1W<zQ)WH(q>c}O!cQBOj4ZclG+bZ#?9H8W#&Z%a{kab-
+_#QFTx?cXCindN?*`b!u>PY-V3kPB}$5b7e+xHgZdKVM1+5Ur91CW<^#udTB6hS$0`*WNA-VV>WtfdPQqAHc3u-
+ZbCzNLNiNIH&9_~a$-?+NN!_pb4N0FO>SyON^dQ1b53<kcR5N~bU0IMUu-
+f$b}@EqSTaI$H&kgkb75_Ebu}_FVR2JMaBg~YP)KlZVo)<#H*tDvS!QfzFl#h3M@?x<Mnpw!T1ZhuI8SC!Z)Z45NOnRqW^-
+*aQ)*0TIBZQtN<(@?c5qNsT4z^bHA-wXR(EDjFlTf$Rd6{*bY){pEp2o-
+FnBORQA0B^c5Gv0adb9jS!GK%R$4J`R!v7{G;u<DMrTSjNMTGuWpGV6HaBxkbWeG3cTO`)Urc#rZfAIUbV@W|S65$QVQN=XFl1ju
+Yd33gZ81SLK{-
+usUrBO9L2qI*ZEICyVNNwRW=T_PZB$Y)b4zA9d3JVlEmT%CY<O8#XG~I2XfsB3aYIE?Z8U9Sb~QqGI9hmkLS{5DV>Ci`LP$+!K~!
+&1YBEZAS~fyQY*=+@VsmIkPeFB6Gec5(S9UZ)K}1q*cxG~QYDGqAPdP1WPef2PGgCNqFlRJUWJFqXRAYB=a9MIoY<OdFZ81h+a&c
+`mGGcd9SW`$zaAYwtOIc`YIAKjNNorO(T2U==a8yEQP);*bSa3&UEp28oT4GE!PgFutcW-
+5SG)!}LbxTlpFk^NyWGzH&MNDc>SyMq+X;M~VXmnpfY-
+vkpVK`<;XjySgM0r<uPhVMiR$o_RcyL5tQCLM!SvXB+P&IgTVL@wpHF|b1QDsthQ#n~~NkUXmPewLuW<xW2I4w>#GjcL-QfE$LcS
+%@LVKHq@L~TegEoVw(EmA>gGI@1jGgU!CR!wqNG)q)@Qb$d2EmSZ<Sy*p4XEH`Hb5T?@V>xVccTQ(@c5iNaNo_Pnb!JpDIA=6-
+NLgoaT1rSyGDj^#csNZhXmECEPDXNZOjt5la%MqfbvJ8QVsBz*V`N!xR%d8qdQfgrZfS0LZB$2LP;h!$L27eIZB0fkZB|D_M`=n{
+MMiRYEipDsP%Sw)Q$#aCNii{JaZOWDMnOtxRdIS}OKLZCbaG=wPfT=acuP}ma!*84V`pY!F*r>@F+@&zS28U^N=9ZmQ!Pz1L1Z{o
+VMk6(K{QrwUobaIWKBh1SV&=UL0LsbMRH+8NoGM-X+$@9QDkdOT1-+^K}%F-
+SVS>QMlgD7MOQ<5Q8ZsLcVtI%F<NJJL_{|>b9rq_Yg%VFXE9}IUsyOZX<~IVax!^MGht3QcywcUHa1sPH#2%cGICW$Yk77#SV(zL
+c~(<TYdB|EIYnb`W;u6SF;jPWc~UJ;PibmGPd86uLsd6VPi1aTF)&OmRB=c|Lv}$;QZ!CaaWHyja8ffkLUu`Hcu81HNLWELEqY2;
+barQ0b5k=kLpLybOlvSVPgOEUHAYlaa9>AAXlrk7Pi#XoNkvd>T5vT*O-
+p7qayL**HDqgILuFr5aaB1jNLfQjF+@aRQ$j^`Fm72(Zbo-
++Y<e^?WLHXGc2q@IS3y=|ZBSNXXLoE%Eo((Nc}z}oNpVC=Gk0uQRZLH4N?JEictUJ;Y&1wwVPsiDY*kZ8LrgMEdNpA!NoiVkb5VI
+TYG*=nZc<WuLQP0nc56#VR5@5<V`N`wN>)WrR5D6ZWlu6kdT(}dPi$i?Fl}W`GDm4kOEXqaW=TU<P&af<I5ab1ZEjL9ac5b2NONg
+nOg3q1WMO4EG)-
+=2Vn;YIMold<Q8741VrOGeS65|7RcJGCXm(9YSVCh=G(%^3L{(^7Z((C(b2&6xPH%TZEi`aPQZ`sPWi@JbQ$b2+Vl6~9Wp6fmcS1
+%oO>swfMS5mQV`@)qHZv_%S4vh<HD7LPWMN4}GfZV+Fl28=P&jyDNH=(2Z&YMAc2P}8buCa>Lt#@>ZAW8iG&e9vM0ieENKHdeN;E
+J>YBx-4OhrszHc>NpZfa#&M_F)APh)Lxb68(CZhA^rGf{L#IcIG#H*{@5HF-g8ZgY52W<zy&Yj|-
+@crrppI9EYMUvo%faAQVIG+#k7W>PVDHgIAxT5L8?Yh*TZb}e!>G;>rkY<V<lF=t0cIC*C^Qfy5}Fj`nhXLfFLL~CC+RxxjOFfB$
+!Zgx>PXIV6GWK()|c|l)QY-
+)K_a&K2^M@BYMIcI1yVs<ujT2W>#Y*<KRcxo*;M`>YLLpMiBPeL|#Z*o*pZeLk)F=upnH)CT}Fj9I>WH>P}c~@gGQ&Dntc`$D?O;
+cuLWi2pHPgzD+Vna<*L}gfPH9<`|b7gc;M>IJ#XJS}cOI1=qWJhyiGB|o+Lv(skbzwz8PiIL`F=9|gd3RDaHgsn=b8T;MIdNiTG*
+4+^M`T}eUrTE(R&`@SNl`;KO-w^IaA9y~S5jwjI5SZ<dUj-ZacM9~OH?ysNK!CVGd5UjZfP=8Lq&Q>LUmI^R%};gP+?(XN_A95XH
+joVUtcm=X;DLFVs<t}b~bHeQ)WX*Of_d~Yi=-
+FMLAe%UsGZ@cyf4iPE#~ZMRZnVFm!flVrNTFWpY7RWOg)Ab!~KOPceCTZ)ItCM|f{BYGo}(YkD_%Z&p!jF;Q%CLNIGNY<g=%OKVO
+<ZEs3<b3uA~S}k-
+iL2y+xS8r`&YAs1eI9gvzcSBfTYDq*yO;cxYNOVC<MRYhzMR80*bu>mzMp$7;W_os2YFctcUra=7OiM~FaAGn;Vm4DSYjIdtcuY$
+&NitMJN<=klX-ZK;cv>)UZC_DhHgzyFUrc3hHCjYyZ)<60c1mtiYe`L4V?t~<d3rK7WN%qWb!ByGL|SrnZCYP6VR24ZH$!YRK`=!
+vd2MZ4cr!<4OK?FnaCk^KGeTK2Ghu63M@m#vPhV0rcXDESOlfUMF?MA#SaC6CNk~dDR&Oy`ay4Tyc5g~_ZE9mnMpA4<HFsKeY++M
+$Y-TrOP;q)^Z(1>9I96eKPc(2aaZ!3|S3)^+I7D|-
+dS60nHDzjNYj0O(R#;J5GHzd0Mq+1rYIAf~MQb@mPgg^EXlgk`aWq3qQD;F!Y*Il;SXg9Ycy44lGd4wdZgN^}c{OoOSaW1cQZRQ*
+W;s+dOf)lkXJIfjL~2xHcxQHQEmJl{YHLkxOHxWRa#Kr2R&97OMtMkKM|5sgRc>`KXKZIJWlBd)b1_X#Ol^2LFh+H1cw%{NICN4)
+UrBFbX;xA}a%EL5HFr@%d38`$PfayRHAY%tFi2xDYFJH7L1K7#aanF~Sa41;Z$nm0VrWTkQ*2OnN^UYuVmNP2Q)x|UK~Qp2WJ_gv
+Nl{04IY(zRcu_}2R8%c9WpqPTdN+7DSW7iwPfuD-dU{bwIA}CuW@TD%P*QYJT4`)VHCAO`M@&IPX=OJ<HDyCqS2JZXWHVMWL~Cqy
+Qg}yqUvM;3R8B-`cSJXBM@3~pQ*2C2VsmIMN>4dac2jO=YG!&#Oma7QI95<IZ#8;YYce%Md2DiSLV9;!cQHs-XJu41S9D@}bb54Q
+c0n*|Elp!=PfA*CMOZ>+LReK;ZaGP2RZcT+d2?1VVRd&fRX2EPbTe63F-
+&@MWkYIeL`HUSIZ`uaGdD<0GIUZnc3604T6teNRaaSeOLaFyQdu){SxRSNb~!m}IeKbMZh383QAjpqN@QqsWI04hGgxX(Xii6GLr
+G6=XiHdOS2;*XXLm6-OH)W#d1NsyF-$ZwZbwc;Gi-HoFhOKba8zbiW>_#uRZTHzZeMJ8aY<1_bunsiGk9rvRbMrER%~WxV_G>eVn
+S_IZh1#Vc~xX?G&M9aOfgAIHZW~ZdM$NHc4jeTZ&O-hGDkx>Sz1JQQC~GRO+-
+U+Hepj(W@T%1NJuy`c2ZJlSb8)>Z%S%Sb$LW)d2w!1S5!epGHZ52N@sRyFj{amOj2)1a5OYeEoF3fPgGWTcUg67Sy^aIXHIibF*#
+*8K~Qf=XLd12XHrT@O*eOLbW(U)XLCVXV{>t2MKex$WixIyR$pvwG<I1zZ$oKJN>X`fL}q7kRcug7N@qrIZcIZ-
+a#cZZaa37iZB2JhL@jxDGgenlcyLEiY-d3+HCQ-DM{8I?cxO#{F?ls-bze<yQfq5bOJ7%7Q+P2&Npf#EFga9Lc4t*}ba*gUW@9Z)
+dSXm7HDW_qFl<C+RB>r!a&$*hLNi2qY;`y@No7fKLpC!rR!LJ$XgO79SaEh=Nk?jGSV&ZJa#49rV@yVGZ9_^eb52n+Gg4G;cQIvI
+b9zHFLUw0IMmSPJR7+K8Xg5YiSYb(1P-RtkQCBxoWO-
+&YXHGISR8vV*I7&xDWkY6hF=l5qGjlm(El^QSLq$_KcQAHIQ7u_@WNvXccyLZ>Ut};*Fja18advWfNN!R!GevnhS5A0MXm?gPIZ`
+lkL3T5AZ$mdjS4Kl;b7w?JZEI9oPBBbrQCU<=SWRhqa9>PfXf$y*S4B@Ta9?_KIZ|q7bYnqqV|qh!PEc!3EkQI*Hd%N^aA#FaRYO
+f#Ni}6yM`lA+MnW`1L`h0GdQN9-
+Yj{&_HdtdrEpSdbGkQcgMKDr#QZRK?GIn%RZA4O0a5GJ7IcZ^UHFs=ybVoHYH!w(9H+OM0a&BXHFf?^=Sy*^aHdsbuQB*KNNp4hl
+b~9`^WNJB9PEBV?RB&#3F?xDLPfk%%Sx7@wPD5!;dTK~lReE((IZ#GdGIU}>Q)6{VWHmx}Z*4L|Y*K7>Z#h*^Mon;KMpjNiSyyvc
+WKDKVZ*zBecWr8TGI&BWLuf=~M|gT|G;MQMOm8t`PBTJCRatFjXh&FPL`7eEMs{OuM@vL4M^IN|Re3Q<YfxBUOHV{+GeJj4RY*xj
+bY?O+EpS#<OjT@oP;O#jZe~nxOi4IUMNdyxQaM*nY&lX)ZCYP$H&<j)HEU8fO+jIHXl`&qUo}E>T18SZM`vF}Ni8@~a7{9GZa8W)
+QZhwMPi9PQQA#jhGjCrqY)nHpRC#%6Y)ENMNlsQ+YDh|RY;|o+WHWYiHdcB~XgESua5phbb#HEYI88ZeHfUyNa%VzlLrQ8fYH?L9
+VNhg8dRJ*lZB=nqGGb3wbWLMIHgsxtXH;@ca94R>Ei`d4HAib$Qc^==I8}2)GI3L1H%etpL3lDZGGcd0I74DMcXe+;L^*I`I8jnK
+Wmi=-
+X+%qTUrI4aV@qU2dRKE~LNiosW^XM@T2VA`cQQ3&ZZvClK|)1MVKHHEYE3y`VQe^Od31F_bVqDCOfpGwR#$UvF?2^sIW=TzVnJtO
+H+fG|c1m$)X-ao)Ojt~EPBKDrWkqsEV@`HUFmXX*Ekia=Olx*CWoc$)OI0yVW>!j8PHR(kQE4!7Z!|?`Nmf%;Gc{><H$--
+7RWMI7H%UupV{33{aB^mGR8BKfYGg`vGHOyuOIKuhR7rSxcTi1iY-%?(R7g2vN?~?6Z%uM{R7Fl$OIcV{T68U6G(|ZudT35-
+PER#RS~YVsMt5;{WNmnPS8{k*PH0*~d3SnEHc?1dO;Ao|cR@EnOjkE>aYsUFOiV2`GDS2;LRV*4Z%kxPT6i%-
+VnarHL{>~tO<`zFP+?ALW^ZscX=h7QHeys?OHXz|NNP%FRb^{%EkjvXOE6e8Z)r1ERcB~OPgYAsWll^-
+M0rbYcv4POK~!&cQb<!tMR-h4X;UpoZAN8tPg!R&O*czKR7F!qXjyV-Hg!~YNk=$QV>w58Y-&$;HE(upSa?%1OfqRyNJ3CmcW-
+%aM^{xcVK+%^WlU-
+?c1LJUXfjDnEmwGHV=XmmF=sGIRZwSXHbrVoPclepbx~_XS3`3`Pi;bDaxH3PdSX>#VlZJaZgF{1S4v7%QCUl4cX(-SF-UGuQ*3!
+yG)y;VK|@baQ(;V1c~x^QEm~$bN>6ubdNyWjb}d6Ka!qA8YB^VARBuUiR(3ObQbuS=S7$V9OG<b|MsjRLPc<!JF+x*yQ8#l~W=%J
+Da!qG%Hb`efNmFP`ZB=@DX<24WUvhePcyLftcTjX;R!VR)ZZk-AdS_WTG*D1zYBG0kGg?DgPD^1?csNFFS!qEvP;WC@EmL+gNq1v
+aV^B3PH&{(~bXad;WHC`RP)T?*R!c}XW@18aW^QR_c2`eSWk^GKd2>uvW_fILMo=_gHZpN`VMj<*b5=n^HDhXYF*J8;Hb_rdN@I3
+vH#jqGb4)XDOJqT1O*cw7X=^uRYgKegR!n$eNk?}~R(duqS2a0FN-{WRRY7ENOj$)yEp9b*MJ+>cMmRxOZdh_Tb8Ku{S8Z@-
+T4{MjHc(kLF=}a7V{b82HD_0AOmKNPcUoa@NHIZ4Swm=0Rx@jFb3{loPgzzoZ%tS*NM}z_cWQ7-
+RbhBEFnM%xWpa2~SyoJ1Wif6vd1H8XM^kMzM`lxQF=t0eP;+i(LU3z&bTM~LHcdHlXGdmkPC{^FZbeH_Hc)j#R8K`uMNvdcaWqp(
+L|S)KRZ~MkQh9A-
+Ur=azOHWimcxX;GQ8ZO}R5@#UGE8iAa5ZLPLP2RVNOeMLMo}<DGj>!~cXo9!S#fzsOKLPjV?%XXG;~@=F;P`_Gfh}pbYggJZAEKq
+Oj39;GH6U%LTfZ;HET>pa%WLka$<9BHfLdVG-xtHZ&OJzIYDqqSx9bUa7r^~Mod*_QcyEVEih_PdQ5FNRX0aUYc)-
+GSV(zmT5N4MaBo>fGHzj3bYx07K{#1xLuXWIaYHh9N--^RbW=fQL^n8WVOer9V>xL-Rd#GzI8!!KP;hWYPHIC@Ze@8nMr21fLs&O
+dK`~M?Uw3deHb!(bOhI&CXjMi~bW3qXcVTgIO*BMDYF2kcP-1y<NN_PlYF}7nbv9yBS5jt0Rb(?`NHH-sZD><dcwsnJZhA*(R8vA
+RZfsIWG+IGPOg2+dSTbc=MnyMnMR;W`M^ATQY;JRQb5v?#cr|BNWMXh}Wj9t~MR#ggMRh_mcr!tENN#UOM_D#PS8h>GWMX46RZ=)
+eO+id=Vsb-7S}j*hNl<7uRCz~rbVg-nHdIC}cXnh&YgkT0XkTMRQg(JhNknvFcvVwuGIKULOG;QccSdS-
+FfvdraAJ3BQB*>6bvbuwQ)N(kXlP$`cT#jUST|`nSY%;PG)XrxI5>4xZBjyQc~(&|G;A$0L}WuuT2*m*Q)Y5^O?XstMKW-DGh;GY
+Hdkv<Luh47Ol3G?PfK5HZgfjGa5GOwLpNi1a8pc7Sz=LkOmS32LUc%3F?dxqV{mq6Qfo0nG%-
+~$Vq#=hPF6%%S}<aFN=j>4bWnO{XGe8sO-VFKT6K9jQ*cQ^NI7I-dURi6YB5htG;e5ZNn>P2X)$VAXf#eWP%v6gIZ-
+!HGjVutUp99}G)!16ab#6@I5k&uN_cieSY$Xba%OO1S6N3-
+Ye7;rR7X%vY;Ia}G+|RUL@iopI9O<3XE{xHLQh{xMsG<@WOzz<PD(XXWjS|6YC>}~b2N5UNO($DF*sjzOg2_RG*UNnY+6Q4V|r{i
+GH^mgI8$X+R7Eo|GFEg&SWH@4I8Q=!QZYkJdShfWLQGV5VNqIVbZRh4IWlW{K~pqMQeRq0UuscRP<k>}L1A=ZaB)FKT6!{WOG8+3
+V?kI_Ek{OoLP}3bSaM=nWLZl=P;)IqOi^laX);VfFkeqJQ(8DvWHdHpK}2jrV^~afT1{0jS#B|6a!EIJLN#qyMrda_S2sCHGgMbf
+c}O)=GelHkHA6ydNKQg^IZ<LUHfA$qH*R@ZHdSImXJ1rgQCLYtPC<7tRZTfdabh!WWm#lWO+|M{Xm~_&Q$lNOYC=q8N^4MXc{eds
+QdBr_WOq|AMp9C1Vq{WPLuX1eP<nANba-
+%7Fl90_H#10jYI9C?S!7N&IWc24Ze(g<OENh`aa2@PP+xF3ZZcnPby93iLpD)acvwk!a8W^4LP~XSO-
+e{?b$L=VH+4dFGgn$lH8*Q(a7a*NY%nx9W@>axFh)#TS!`-
+CcuF}ja7#r)Xh&>jc~^5uGD>YmM^#ftS7LfrVna1VRaq@&L^x1*IWjp`GB;00a86cnXfQK&MpbJuPhV?QS5Gr(NJ>>UR#IkebTCF
+RGG$C`LTyxEG)q%iYEnaMSXxteXi;cxab{I*a8YDKF;hb^LTqy~WOy-
+3aWHXaH8XT*dPF%|WGz8fT4r}aWok?@a5F+UdQ(S5aY{@ydQ&)dN_l2uVmUc@SaNbUH8XTAH#IOtEn0R}IeB?>HAyi_P-RI-Vpnx
+{O>SjmF+^-mV=_iXM09m^cTa3`GiOA3Ojc-2ct=HNM?ykbSTIv`P*P_%PeDs-
+O>0v$Ib$+xSZYm2Mr2rTGDk{iaZEU7cSSH`Xjv^<LvB=RGIC*GcUg0HIW$;hG*EgoZ%0W?R5oW+RzYoOc4Bc>WJ_XNZD&YDPERpM
+b2dzHRBSL;XgNn%IZtF{Ge>YXLU}T2Z839jI9hHqa8y@LT5Cs0X>et9Mp|uAa7B1mRyb`?YezUoN>^8CaA$2YWjJ3+LU2w;IdOVt
+XmCbpH#tUEHc?PSK~^wUI8ahfR8UVdXlF}FaacrVOL8$;cvo0MG-
+66$Rc}H<ZZ<MRFg8hfcU4kNdU|OvLNZZzK~70zYIk~RS50;`Yff%OSyfa>LsddGT4ZikP<J$RMNxTgQDj4KVR~;lIA3{AW@jx<Ni
+k$=c~eesY%)YNa#S!wMNnllaxiRgPiZ+rL`!Q_HFI%yK}bt%bS*7PNI7IwYD#!EIYv20HgI)iV@G;7RYWl}W=%;^UvF?&NN{6PVR
+l0>W?xe_R4`O<H%NMDbV4n6b!II_Y<6-sdN*`UG;T<CXmEFHb#hQtVs3b7ZDUk9c6T^7PGVM3P*G+yb!%}~b#!-
+FEn;h5WI=LjM|5&AGFVt=ZemF@Sy^UPXK!*#H)Kk3LU}l0L~KJ*V>MZHLNRD~QDZ_^dQ@0XXjV>CZ*F8sPF7eoSx9CvOGHpPX>>t
+JW_M6<ZY@w#F<)*<XKH44I7eq@NMmDPcW+5iNlZgoSV}lpHdtd-
+H92p0GH7cxMl^bBF*tT=R(fAWYF}_OX)RiLQ#5x}Og2z=Y+5u{Yj8D7Q*}*fF+@)@Z&hh=ZgwzQV>Wp(WO7GVI9ND#XE0EAT19hO
+Oi*%HWMXbgW=?HlL`Hf`OixB?UwC49F?d5TLQ+skRd-1(GGb6~dTMEMRasYWO;b^9N<&gJOhr#kZEsR-Xl8hNO;>M7WMOn;M07K7
+STQ+hVQFhhSXfRib3;r+RYh@Mcu+)GQC2N(LQqU!K{#4tbWSldb#pXYWLIKASwc2MQA{;QZfi$%K{PXPOh$QnHDohpaaK`xb2V{D
+Y)oxKRWez6YeqwQa9B_|Lr6+%EqH7*bWCM(a6(Z-
+XfsnYP+@3xL}fv6VmL)rVP{oVcSS==I8I+kLqSPrH%NG2F>N(+OfWE7WO8k7M{I0tG(}N#aW{8)R&Q-
+gM>%CgR(eo!bw+JuPi|vRNMSipGh=o{Q(-
+tcV^}m*NmM~tRAX8+OE_j%T5D)SN@Y!PRZDhdOL|CIb$VE8WL8CCYjHC<GBj3oNkw8`R%J6*Of`5mI7MQ2QcqHNF+pf+b!RhGSwc
+!sb4++NP*Gn_a7Sc0GfGiPOlwa!UoC2RGc#>yX>T@BY&J?-
+b~jN%Q*UQ$R7XT<V@+!^LwascP)Rs*RcU2;Z+I|tMpI*WNHAzwMN3dZZ&P?}L`q|4c4=BzS#eo3S7k;vFi&Y=Zg5dzXG3*%FiB#0
+Oi*TFV=+ugZd!9_T6J%EaYkuNQbc)oc1mwYHAXplXmdAJFn298Vs|!0Oi@@vPc>^(L2yfNb!ugKLRvOXWp8sqY%?}(Y&BR~Q8q(w
+Ycg6xa86%Ta#u`4N@;afSy*#8RZ}x$by!DrIBz#qP*g=wM0jviS434-S!H!iR#|3YFi1;gRY_k>Ic-
+^TGDR&>cWO;HIbS(aZF+M=O>Z|uOG-p;Q)5V2byP%eb4*c7Z+TI8G)-_eYGZ9`SyE+FF?30FGIv-lQA1BOG)^rxN-aW8V@y|1PHu
+5ZZEH+$L^yI$WmR%$cr9ULG)z%(OK?|DVN+&7G-gkAaYslwQ!-
+0mN;pqUSwk~3LTy+!LP1bZM^IukPF7KIIBGdIUw2|fOlxXXWGzy6QD`wUba#1aSXeDFT0~_zc6LTqOlCuBXh%phd2~@!OEY3)H&k
+U*FhO-UYgSZENOwa}G);GEHEC%}OE*$PbYg8VL1tK4Pfuk+XE$hNNpg8-
+YAt3lIAmFNP%~p?ZDdF|OGPkgd38`!F=$3*c2zWaO=e3iZc0Q>Vl-JvEpm7>Hb_ZTQEPB-GE_EGH&kjvUpQBJNo8toZcSk^IYn<x
+XKYC|bZUBLWmQ>eZ8I=XQe$m0UrjA*Xk>U<VtR5hRAe(SQDQb$MRH3}S94)RP;7KHGHWz<F?KOVFhy`jGemAyLPS9{K|@h`d30H4
+P-ir8a${0bG(k^8G)GG~ba6vvO-
+)Nhc1UwZYIS#bEk#6GZf`PTa!F@TR993nYI$~aYejZ&SxHn*H8E;%PHt*UHF9TUQZr(AOKoytNj7geM|EFzXIM}~XnI;rGea^#Z8
+vUIW_o3JFlKByc1%cAZC__jO+{i*Om#?haCLELQ7|_xO-?y-ZBKZ5FjY8kL^WthGEzlyRCp~&I5~M{MlwfwNJLn9a#U_(cTr?RY-
+li6G-
++QnPC`g&OEPmwQ8rg+Mq*h<R$@qMY(_*%H%&NmbaFyWWo~+OQAABdMQKEBYe;5ib4*M~VNN(XZc|TEWldvEWmRrhW>YkJc~@{>S8
+HupVs&gnXhd^ObTw;ccw}Z#Ur$+RQg?1~b3{30aWir^a92c7Vs}G9Nk~s&V`f%QP-{+XWHWb5P-
+ag;X);h$FmP;1cyw4zaa2xGVs>&?cz7^*FjiAhOm$XGHf2XKb2nEqOEXV-
+V^&Z!K~`{gQ))FvbyjCiMom&!PG4wfY%Op^OHWF4MS62@LRMpHOlNpic2Rd(G+}m2b455Ubz@UXW@v7BFiT5xS#nKUZ*go@MOR@#
+En`eeadSylUs+CbH#AUiZZ>l;Y)5TlWqMCjXg5<uZZbJXS~h1{Ms#>gO+iC2Nm6NeOHy=7Lo#+YL2Y(*a8ze=b#7=&IdM&AOjJ=r
+Q&vi8bZ22lbYxOBPB%s~Z)G<)c6v!URyS%nYjRpKZFf|6Qe;<FVK!!OcV=*3T4GU6Q9@{HV`(&aFlcgmH)BU}HbHW1GEZ1=cvEO_
+QBg!`H%)9;c1c!eFnUc$VQhLZK{;b&IdVldHDx$vbvZR}Ofz9JOiXP_buwZ?X*Xm>M^r{nHdZ)xRyB8dVrxV}c1=b~Hf}O?YI$xs
+V^Bg%R5MmoSZ72~Hfm^BR%~x!I8ZWqNLOn}EkjpWa%MSbSXM-0N=GzUH)Tk6Y-
+vq7GDAgeb75#tY;0>{Fm_N?EoV<}EmBx{a#wa(dUSeHS5it&Rc~-eLP<1Yb4X=wI7xOmG;Tq5b~R68WNAijPDeOSO-
+@ZoOm$&5F>W|_G*@|8Z*6jFSut30K{st<Y-
+MzMG&f6DO*T1dc~^B}M@xEBFmYv7VsJ+_SW9PYS7I<%a#Ss6PB>9CN^(*|Oig2NbZ2BrLQF$;Ra97CcUE*)NOU)IGdWC4Ls@56Z&
++1LbV65THgZr#Rz){jNib|RX;W!2Rd#4-
+cR5OPYEw01NpxvTL{4;YYiU(yOiF4tHDPdidQUlFPG>DGGgM4&K}%I?Xfj1&adTKjOKnqjYH@FGF>zQ{F;zEfbyRq9M{IF0b#z8p
+dNNl_YIJB;L{?Z#NMufPHaKc*c4<^rOlmo1PiZq!R&i`YH#18_V=z`iOHxf!Uu-aIL3A-
+{ZFF~Ua#%7)bWB8OWn*t`Us*&!I8jJ(Y%w)*Wm!;AGkR!AbXRafEpbI_HfT#VGE+4+RxxEkL3vC;ICWH1RyJQmaA$TocSlQhT1+!
+IaY!^*Up8t;P-8-
+MWlm37cX3*CSaVo6T6RlORdQl9H(_l?Z*FBRT60KqPey7mbWAj5Oj1O7cX4$sH&{k#XK64&YC=MCYBxqlL`z?GSVdS&QdM($Uq&r
+LbZ;|ROKfLqdNE@}R&sD<cxO^cH!x61LQG_8Usp6}Sy(YvLp4HBPE0jcH7!dmZB$2hRB&fUL}yKDHFi>NSyW_sM=*0SbVzbiS9M8
+RLuz4AM0s{+S5Y=eHBnepMR{pxdNpV`Gii4;Sa4KvNi%eIaCu`hb4+4FVP-XQaYS-(I7(=0OEyC?S2R~PNN;U7R7-
+JGUs6v^IWj|OQf*C5c4<^CZbE8FIZ|a)P)RmPHEMHCS9e%2NmVj%H!Vm?Mo2VeV`+IrVr6PpHZeqSQ(t*QUr<GHW_NivEqGIHZf;
+scHhDEvab{FiNJ3O_Hga!EYF{=<LNs)0budG8a$j?AXj)WqGI3IEVnR81H85~BT6l4CL}+(xQ$#stO;~zGctbEwacOK-
+P*_4nL2r6DQCCYcYBfnQXEjt+R%%yJIbTa|T3=L3QdL28M`BP{R&#1-
+Id(NgVr^DcIa4`wM^tKKIcHjRdRR(LRz^*3a!hJ!MN?8OZf|UJb~Rc>bz?<ILSZ>yYEN%>bYDwnK|*h4M^kh`SaU%|aBg#VS2JaD
+X;d*-S~W{iaxytEXhm6gSz}{QPepBcXk>C@XGk+fP)9RjS~Y7-aAIFdQFBmkaBF&Wcx-
+P$a%NU^Z#h#?G<I)yX*ObMN>ONJM>u6@cvwwJXIOYORY)^AYC%X)UpF*QY(!F3YENorc{625HfB?9QeikactJNePe)8MdT~osHFk
+ApUu|J_Nndv~F*R*gG;>!qNOO5^Z+c;NX?a;@Sy*{iMp9I4WqDS3Eo&__K|*(Ka5zOcYIkHYP*+uWYHLSXR6}ECH)TaZSuu4{Z+K
+-_cv(kmdO|a0YiVwAX>M_4QBF%uP((>bX<{~7RY*v1aY<NoRY*~1Pi0tTZB{fzP-H=AQbbf^SXOv>LQ-
+OLRC+XbPjqTTX;N`hQE)I(N>Xw;O;}PbNHchPSTaF2O+{H{VmD5AOkZzgQAIdwQAROPZclM)Fga9XG-Xd`OEXD0d3RVxNm^4$IZQ
+1<Xj(IBQD;^`Lr_{`Z)`y{a5rjkX)tj~SYKyVW-
+~%`V>mf@ZC7t>OHVj!RBc*TGHqmSICN@OLT+JHcSUbsMo&*yK~FG7Ge>7|V^l(IYjI3ActKBZY-
+3U_GIdyWQe{XqUv^A%UvD%tX<=4VNOf#WI8;tZVmVY$Ol(+hbxmPGW=mRMRzxjsS}-
+>@OEYprbzyQ#LqbG!QY|@BPefu<PAxT6F;Zh|PC03LOLR6hR##bVLR3jqR9SjwQ$sOMF?4oxVRm+PZBS-
+8Ur{hLFjP@VWkyD8HAhWyLUKfRSvO2Kb!}BxcVkz0FiBE2Fik{CcX3fxZb4dTNl0Q$cz94`SW#p_LU>v@LQGe9Lq~2xLTolIQEp;
+ZY)4dZLT++xctUSZMRsyIM0PhgW?@iqcS$rdXl^nvH&J**cStx%S2J~PSuII#cXDJ^Lvv17W-
+%>uQ#X2YO>QkubVhGYcU3WOMNc$mRBLi<QeiSqT3KICc}-
+4jRYpZmYcy0#b7O5scw$abd1rHBcx+)zZ)Qz$RzXikQ7uqXI5=ZDcXDldZf`?XXHj8qb4xI3YD+|FIBG~}VN*&mHA*sRF=}5!En-
+<TLu*4uc0^%QNLG1ENOx3EaC$~pcVAO+b8=5ia%p8#N^vq!b7^jCV`N2BMt4GOT5WN8GgU)EElhGbbu@8eK}}b5S!QcTP<S_OLrg
+<6WK3{ObZbabP;N$aPh~kbVoYvpP)kWIRb@kScP(gGF>^^RH)u#~PH}o;Y+poZc}QPlMs;~sH7!GDNH$eLNOEIkRBCNCHB3W9M{+
+}DF;9AOZ%2B0GH_T@dN*fOW;0QGXmCqzX*FzhGh<9|PI5U)QEE42Lr`frSZ#WBG)gTpXL3|zM>a`pF-tRbXg6*_M@?>8azr^nG)7
+WJV^&9SOIm9(NpUbWMQT`5QZ`{?S!P#Nb3#>NZb3nDWNl0|VPkJWY(+CSRarttIYT#kRx)`pT5DBnb5l=gG<Q*SMoejUS5Q`DG-
+^#SR8}@&Mlf`1L`hjSH%@wOYI0Oaayd^+RcuapGDbyuZEbI3acXLKNI^?uP<TspOJ7H3cQs*DcUe+Hb#ZA`H%CoEP(xTXZC77cP;
+hcWXH;xfbw^BYVRlMoIcGISNlsWqT6#ulP*!buMp{`{X>?F%Q#E8`K`>J_QFmrDG-
+g6dP+DeBR6<u&G%avOaV<<zZdEvCWLH#oay4OWYe{W(Wkh9AG-xzYEp2vjbYf>_abHMcQE*T-c}8zxS6W(eZ$(W-
+H8^KgV>M}XQEFvLR7OKFGj~=)XL(UgYI8(pT5@YrV{bJ@O?h;7a7tQbZ81}GF>q>0S2Q?sFkx^rVl{R*ZDDgxLos1ZOKo;`Q8#o@
+WI0D;O=xjqX+lqLbVO2NPhV^_X)<w7EmB%DH*Z8sa%*~TGGszhO*T_7cs5FHEiFh;IcPI_QA<j7R!25vWN>9<Q)*>-
+T5(5qWj1+Od1gUHQBhxUL~}S+Ms;dYb!Rz4Z*WC9EpJmuY%+6BGh=X2Lr_(2H*Q3FWodCqGe}Q(a&T~ARAF&4UwTz*SZHW1Q+j1$
+GHYmLdN^%4Oh#EPF>G2(X*f<#cVc;FMtOR7b~S4`Q)*a5Yj`k1V^VESQ!;5aFnKg_b4G4jR!D75cXW0$b~$frHDxwtLU>3{Y-
+urRSXDMjQ&M(RR&r%!G-*^uL{wBWRd6(OdUtbbOGYwHL`g+0X-
+jKUQEx~vGEXsWcy>@uZA@5gK~!2fVrhC~RzgigadAvnElhDnYe7n7YDhUWX)!rkM@cwHMS633Heq6TSy)F!Lsc|&MNDo&On65|Su
+rzkOIU41VK`|=HcU)TElp=|WN>X(H!V(7a7;sLdPhN1Em>t{F-
+28Dd37``a7JP_L}o~MP(pVxV`WBlcVuxfGH5q(VsKVzZ9`LNHBomqMod9xabZJxSu{3qOKCDTVrgMbSx84&cy~@?O-
+e_2X)$3fP<3NAW@U3ZHE%ddMPXz_Ol>zqEplRWVJ$UcG)_xtIZ0SCaX3Y4Lsvs#G&OowL`6|Wb5uuFS50|EIXF*Cac(wkdTnxeH8
+^fiWlv9ZX+mm3bx198WNbBPVPbT8P)IdHT5)elL~ufEa78n8S8-=rbXag>a8PqWN>g}QPgYnmZAM9FVo_05F<32Bb#Z8LG-onRR8
+lcGG&WyCQ+IJqb~8+4Q)_xML3V0XUuj}^cQRBpZ8lIdN;Yv}R!MnPQfyF5N>foZG-
+z2iby7}db~IsTbxLAnHdr)5L`+9=O;b&8P*+z^MP+kXH&S+YIW}-Za&I<IO-@c(VOcO@P&9KfcUCo1QDaU-
+a6>e8SWZxEY)C^mY;HDRGH5VrL^x?|XkS`*S2jXaW;IV?dRj|zQBPJ?bZ16PcQ<TNUvPFraA$dGNHJ+rVs=?<cV$m%b#PK_QC4Pn
+RWnvHNNGcKa5!U4UqVA+H%w%3NJL^;WJ+gqMrAZXHE%>SHc)v(FiUM@bT&k4c}iwPb7MGFYgKh)Ni9!UVrDUCWH@p#R(CgAQgcm2
+GB{~zWK3o`Ol4<eMqgA+Iaz2zRx)yEVK_84a7SrLQgb#&Sygf}M{;FkG);DGMKnl6STaU=P<Sv+S~zTTNpMY4NmXZ6W-
+(+zGF3TjPE9d6WNJc7Vm31^baH8KS6@VBLsVI4Y+6AyMlfhjQEM`7c0yN8Ffv(4cw%Kzbya#xaxgP6H*#+_c~N3-
+Z9!vYH)c3bdNEluN^)&QO*d#tGI~*HG%{jxb~j^hW>i^UV`42#LS|}DcsY4TOKfa7VMa?<ICNroOf*_!Ha2*7VMc0HGF3@ec1%-
+oVPAN5d0$ded2DA{Mq+nDGkQZwbTUp&Ff(OkS!7LBOhZ;mOHXNSIap*>cQ#CBZ&7z&LvlrEWk_^UX;)V?RB=O0OK?n7Sa2~(Z+0|
+eEiiI8LOEqjY-
+?vlIb(V=dNFoRX=zVrN=<51V>ftmR#k3VQ%FTmVrNS+L|HdkO;=h$XK8d*Z8d2(LR3OnQ*laXaYr^zQfyZ(W?3_BO>9jqSXNF;Mt
+DYbZDufVGEG`xPD@gAM_OS)PiszkYerTuG-Y3RSTH$pQg=&wdUslHO-)BtQZZ*UVPjNoO-
+nFSH#bUVElE{uc5_%)P-jMKL~b~Cb9gy(ZB|1>Ms-zCI731?MQeF%c6UvANL6T1bxts8LpC;TX;nl+G-
+Xj`GGRe&Su#XxZfIzFPg*cBSVS^*Ycf%3HAqxVZdq<{S6MV)XlzMKLt|BTPg+%IF?203S!gXXaaT1@HZ?P3b~7|;P-
+bsgYFTq*c6m=rS~*8lcSb~Nb#g&%GGjM$V>L8cRZUf6NMS`vQf5w1dTCR0N>@TkQe<doNqISCF<Le>Om$66b8T-
+}P;^XUP;^5_WK~XiYjtBVL{o1^aB_A?ba{AgHe*_6S7U5zFiBcPOJ8<Uc}-
+z3GHy&sFh)i}MmJ$mNJDHyVQoxeWI;4IEmn9lMLBU-Y;8qFb75wAab;gpcv*9KZ7^DAc}6)nVK-
+J&XKzAqNH<ktHcU4;I5}l+Pk2;vWlL3QX*f$-
+a!Yz}az`?0HhMu?ElfE#Ek$2BZ%INla&&rQHcm1@X=^fhby6^HG&yQ^acFH(Z$xEuMQ&_aSZG%_M|V_Jcu-
+0<c{XWgHezOaVKZ1rQb9s9Gk8KaVM1bfQ89F4V@hZ(Fi2%EI7vrKR(5qrOk_t=aal50M0HqcLtiavX-
+!pYcxhQ@UsqIdRAfOgc``F~I7?SBNO(a=M`=k~O=d%IZ)iztXIE!NR7_AdZBTe`OF3mQIZ-%4bzwL;HEUToXi-
+B`aBMSaNNzz!I5kFdZbEr%OGac+QfftONM%EFSZGXndPFT~R(MWsL~AiOd3ShHM@LL)bVxx_Y-
+%@IGD~kxQF2OicS~<nI8=IbYED*2Ute!>M0RveXJu|xZ#i>nSuHqmMNM*9QBE~!Zgg@%V?}vVXGb(=dTLHWM{##hRar?<L~k}}Pg
+HMePfvPcMoDToS!pd;XH`UaLp4P$bT(gdL`h*#LvT1!NklL-Qg&EIb8SyycTz!XY*SxnbZ2crX=hbPXlZn0FlA9zQD-
+<zGIvNvLrYm$aa3bpGi_xyWlUO2cu!SWPH$~zNHS+aR5NZ)R$^skSuk;MN^)&%R6%KSR6%b<ax-FUOhRW!bxch)YG`>*Ms84KMp$
+%VR&H`qL25KvNKkP?Pcv08LO4lSX;f@^Hf=FVc4bvESWZkyEm(I{FmX6qP)AlqHBe|yW=2CxZ+3N9ZhB#CXklV`a%W9<ZC_SoYGX
+KBEnjI)Y%w)fVp?!VPGdJ=SWQkcV{mSBcSv7MP)%`cSxR*`XG33YM^SW5H$y^mWJ+vdUte!RUr|dpXgODIP)k8JR7WvxIW%`fPf%
+}dXG&KwMlDH6RA_B*G-
+XCnYf3XUOJ!qfM`kcVX*Ef0Hf>EzbVPS|azS!6PclqpML}jwd2}suR&GRgOL{ptVNx+mQ$sRiLSIZZS8+;uEkbB-XJ=DuH)Ks%bu
+DZ`XF*PLRasR|b}>*;Sy^*db~8pcWl?xzQg~%YZ8u3ra&c}(d2&=TMOtf5Q*Uu{L0C&@V@^pePj`8FYhiOTQCc@mK}BsbPc3M3Vm
+572F)&4OL0Dx;aZETiSa@PNY%^_Yb2w0PXiaZ*M`2@FP%T$!PG2&3Z((;qGD}%iWmq;fQd(k8SwcrjXJvXhEmbr}IdnH)O+i#>c1
+SceElzJkWI0!2F-Ap0a!G18Vl{GCQgd`SaxpMtG%`g-aYja8X)`x;aWZu|WM_0=O+iFMV@y$0W_M?HcXfG7Y%)<+MS4&}Hb!PRO-
+(UDaaKk$M@>0qGcjUyOJ_A?P<mxXFnKX^a$;pfPh?PUM>%t7HdSR&ctbd1NHRHPNJTj_ZD=t<W^hYdd16paUrK9MbS*epWlUdWW=
+T{zbU1lqOn6jLI73u;P(gA=IWtCQGiFOzVKs19Uvz6zadS&%Fl#ntS8rcQMmKA5LUB1_VK-
+$+NN7Q9H+D>FWomd?FjPlMHBo9pVn#MWO-O7pNm)W#MOrmwSV(ndP;xa$ctmn~bZTTxd0KaIWlvX9Oix-
+tH8^)NY*tEGLv}egQ+YORSV&rGLuF)aXfSm-GgoC*XLMv_YDsl1L3uQ5Y)3drR$*dvO;c7%Pfjr~ZBkTgL~cVkc56y(Ph@scQblG
+}IZIeFd2~)WOLI~(VrDgKZB%eKV^?2KV>n|&ZBTVnF-CJUFlBQvEig@HX>LSMV`(yQHh6P4V`6MkaAjm^Vn;b>ICw;5c~o;oT25k
+fc6v2yRY+K8IdnKxZ)i_!Sxa<BUu|k?SZ{4hSz>HKHCkjtN<n0BQ&dMra(QWYH&<0xbZ|>rXh?NwYF2G}YiUJcRcT3Rd0%ihNOeR
+=FlS|VMn-uuFi%o-
+b2M~FV^DK(ay2zyQcXl+OITG?Ep9MZHg8o^M|wDBbV7MySZrlsEks01PisjuEi`XJcTqEGOj1=)Xk&L|EoVkVF-
+1*JL~3?=d3sqvZ(%}WNJw!qb$CfwQ!z<mO=DS5QEy*rOlM9tM>b4NXk%Y(Nij?`Q&&)SG<H#Jb2V{mYHw+CNN#s6QdCMfW=}zQGd
+D{}V>DqwO;T}4d0}QSYhq+hNpEjfF;Gx&Y)@HiOK)aoZ+1~)LwRyZHh6DmSZ_p7HfMHiR(NhsF?BLuSu<E>Mni64b5})gXmvqiUv
+ErAW<_LXV_0oMO>AX(RaRJcEn{CqFjskbM`SlcSZ-
+oSd2ll~NOW07R8KKuM{7@KMnyR?M@B+NR5^BJNN8bBGEHS)W^h4gOIBxZP)b^AaZ*ijW@1`HcuqG@GB-nWVmEbUVKHJ#Pe(#|Yjt
+QgN;6GgT1#~>Xg5_vadKE`R4_9%a7i>&XHisGc|>YjOL|00N^e7Ra8gKFVstY&VP$PJIYLx3R!?e5b5(h9R(fY;K~G3jY&SDCL~v
+I_F=#PaZDe_AR&-7=M^Q{uNL5uZUodb-V@^gkIb%yQHEuITb#XXjG*D?bLQOR^N;g_VFjQ)FZgx&IPi1gYMs-GYFhyZwF*r6yHe*
+C>aZ*GvFf&<kSW<X#X-
+P3ibT~IML`O1qSaD8mLPTj!R#G>5GfqiWL`y|bZBRy7RZwwkElO}_c0y${VsvmhWNlVNReDe@WldsOS#d&8d2mc+V^=UtR&O>&Xk
+t-BbyzVlQa46#b7N2~GHY%*EqY;acy?q?Qe<#hP&83-
+F>z%zR9a7VXGuv^ZcJ28Qc*T+Uv(`tXJ|=gR5?LkOE*_Uc2ZMrNk&&tO?gyoR&Zx;VPt4%LNiisX-ZLZR9H4la6&V3Ge=r!Ohq(d
+WqNsMXE{N3bZbFZQbA{Ld3j=5O=)mtGE7BzS8Z-
+&M^a>1WKB<1S58HDNo!V5Oi@g6IaYW{cWZA)VL?qxaY=ScSVe7ladkOMOkz<<Xf01}X-
+0KSaZFWuN=rjpX+vXoZF6oxS#wcWQdu!>RWMLSOm{(UQ&lu>W@~6ON>xo^YArTbVMkhFW@}MWGFEhWS#WG^RbgUjbz*pWN-
+beRVl`n`Id(yDT5&RMX-9BtIYD7jUtdu}L3&3^Mp9}sXJTPNS$1P|Raa<wL`*V9NNjasMOR`qcWE+1Y&l3!EpJeGOhal`R!Dd-XJ
+>YESVc%lQetaCH*aEUT5V23OKLe*HaS{TZevh0P<m}+O=VVPGI(orLN!=pP<3#3d1FLmay5E&G*UBbOj%!3OLS;$OJquLMQ=w&L1
+}SqEkaIKY(i^vPBKJaI9YXOWK~~8c1CMCb7Dm{GE!1^S}l4_S4%N<N-
+Z{JOl)sebxtusH&!@QPh>(^L_=avZE0FpcTP=EPh&82cx-
+7;Y)Ds1Ur}r}L~e9nT4GglS~Fr&Utdx)R#awBQABuGEjDmTQeiSnGC5&SL2h(oRWW)qGh#4bZ&q(hZAWQPElEl(PBUt0RCse_Wn)
+%qd17gGZ835<OiEQ(W=BVQVP9i#PDF52Ohs*SW@<S(Vq|1fNibqmN^)UtHCa|PQg}gSdS+!sRb**bF=RI}F>_Q(ZE-
+m?ZcB4RHB>M)I7&A%VpDWXH)v>5GIw@oGiP>dF?nQ8a!WKsF>Gx`b1hXZVo5Y*V{~$NSb9`dV{=z<V@X7HcXnn_Em~hhH8f{WQdK
+u~K|*Y7Pew{HQ9)5^Fg1BGOLJLdMPFf0G-
+6XmPC_<RPg!zMVQ)@TT69`@LT*HCX>mzObW$;HH)JqMaAqwsbW=oia#BrhT61|(VmN4LN>q0>RBu^UY(ZEvLT6uUM^sNkd1ZG_X>
+UPFK{aN0QerYOc{Fn{QEgIBYiV*&N^V4AX)`i7M@v{%a#e9(OgL*}MKE|xOISrmS!88Mb2U(LPE=`iQ(sp>M@mRfV{SQZHEB~tX>
+4CDLNPLGLu6}8RZUnyW<o<@WmIf8GBbF2W^;LDK{-
+xyLrPX}b7W&|ZDVUyGi75@Sx0YaS654SZe(&;WpY${SYItmVPi3CZZbtlO=U)Pb5?RlHD**<b~9~xa(X#Ncy4zwPH0kiVo*m-
+YFBtzNN6=@Qg&@sGB9UVUouH*MS65WIBQTwQA|);M^{ldRZ>Q5Y+_PmIc_poY%xh$a#c`gZf;smdUjb^OF~X$H)&UHLNr)rOG7hf
+XI3{~Oj1c<P&HCSZhAycUubJ-Q)gIMNl;>AY<V_qX;DWsUspIdRBcgiHaAgbbx<}|HE3c|b6I*{Uw2MOHDg#UZ7@w^F-
+BTZIdC^pbwpHWWl&=_Ff>g^GkIlUS2l1&OK(JESzmZ9GeJ*OZ*MVeaYQX|Z8dRhHEmZ>Rb);yX;4CBZB#T^by-
+<jT6l1DMm177NKi0KVq|%0H(xhyUu08HN^)X!a(PBhVq-OOaAa*$N-=CQY%pwBPgGVxNpW~#K~-
+`$W@%DRc4tdtZ((vpUpF;$F;_H6MMht4MR;v*Z%uDPOKn6=HEwuhR&X_LOHxBlFf&wRY&SDmc0z1(O>Rs$dU|Fuay4peGf7WmMr&
+n5OLsDDXLNZra(ZNMVN^k1aCmlRFhetRM^;u>O;tlic}RJ2HZ5aGbwe_FI9NG!YgtQdN@`CvSZQQyN<~&gazZ#mct%TBc}Z_hOf)
+cVG;u~_RA@v*IA}pdIAmf^YGr0_Pf|f&P;6&4MNl+ZGjnZBRyj&ZF=}&mHCZxgb96*;El+N3YA|(FdRa1gOEN8UHEdZjW;bqCWJY
+6lZ)|sHW;R!JOlnzmPGnIrVK+@`aBwwlQe<pjVoOqDS!-
+l=Urbj;X;oKfOletKS~OHbLNQBlZ&^W3Ep%;obz@XcWH>N$WotKhNLWxYbV*lsS$0`vQ+RboSXWwkGiYLOR&`=&MRZtGd2eZWZbo
+88OJ!6|SwnM9Q9)>UPE|QrY)oclc{VLFLsM~7GI2pSQ$k5`dNx)!LuG3+Vro}(QZRRCQ*Uo`Gih;aIY?+kMnYO?S58@LVK910cu8
+hgS!-r%G*41(Y)y4=SY~-yI6-!5ICo=Db9XdOaz}MGSygssHc3k@Y+^T9S3zGkNJM9PSU5FNczQ}-
+YHUSDFhxdKS2s*;OITquPc=h0QB`zRHBxj!dRKHtV^mIRYIHJBQ$sCrR#s1KRBB{ac1tm3XKhbcI9hWzOIU43N@Q^}MO06BN^?(h
+Q+G90Lsm(4Rz){NR(VBCXJ=$*Q8{{5GgDM}cQI8%PE$f<L|QgUazZmXYD;r)Nn=t@cS|^WHa0;`YgA5nRW~h2T3<|QF?lsmW=b_!
+OjTldPHc2{WLJ1naAYt+M09d;b#8D}WKl~tc|lG$QB`#<N@-
+(4Hdk0<H8n#)S5;IqQ*<{+YfMRObW~+&W_ETlRx?+1ZDe{%Z#YX)MruMrP()X5NK8glO*Ue0aAHnzIbvi?Gfy%}Yi(~ya8Y$=Rbh
+B&cylmQY(`37Emdn`L}hg{cx-oTXE0E6Q*StMRWn~-b~Iv6bx~PrQeR(6ElW^qEkZX*OEG6sQ%-
+GPcR@u#Mou(Xd2()HR$p;eZ%9sQX+d;HWNbk(FhP1|MRQ76UqW(kG%ZwXa&B{VW;aAmL3MFqWnnZhQE@eDZ#Q*pFkePzb4F!wHg;
+u7K}TvcaARawa5+^<MN&CVR&``rc}O=@YGY7vVK-A>IAKa`K}BIxLU~VVV@YX2I8!!iF-SNqS2RmmH#BQjdUZo)c5q2Gby+h>GHF
+A4OJY<wElEUZQBrtARx~YVPB=$3ba`qpGdNInIbnD?Rbx(VOm$>#WoK4ab~rL_N^w?aQZ{i<PdG46bUAo8VKR3#L}*n{Om8hUc2R
+6rPE}Y%R7p=lRY62VZ%0s7Y*#WlElFf*YGFosQ&BB5abh`oMniCNO-
+Msxbw+bjZER3^ICMBhGA%(+bWb=;GI&R8M^J4`YHMakWLZyUOiyNUIaV-BMK?-PMNl+XaX3L`abq=VUq~@lMre9DI5sqTSVDDXX-
+;V{X-iKnQdl!<H%Ki+O-
+FJqbxl%iI5{;rIA&IJZEs>ZNnb*Fcrj!%bahL1Pcu(nZe?skK}$k<Rz@;OOk#0(dSpREb5%D|LQ+#vFj8MmIBH0BSXnh`ZAx%?Pf
+2P|Flj|WP*+7WOfqF}Ej4;Ha#mF_QC4SScT8ANa$iGZGGj_hSv6yKL1t4@LuO27HBCrPYg$e;cSB}wa#uk{ZD=%AO+#vMZ+duZd2
+eHCGdV#_QgK*fW_C4nMQ<@dWl1n)Wp*-2MsIpCW^^+)P;pvwMlf(fHZ5>$Lv1ivYEd*sElXxKOjS-bVl{VCR6<%rVMlFhQA1{GO+
+|1@PjECuRBdloYkEvkaAikLV@_0YW<z6cG<0WhLPs)pV|8w3Pj-
+1|WHCW=LNi52LsMsLbW2cIH86B^WjIe)QAA^DQfXsGOLA;TY(q^mX+vdKQ#M0pYE@}dLor58R#|ykVMthOb~Z#xEloFhXmn#@X?S
+X7Em3hoGD=HhX*pjwIcR2QVpc?OYilriR82BOXIe2?d1PN-dPYk{H!Uz_SVM1YM|Dm%Xg5YmQ#MRPV@G&&a!XNqVP<S}M>bVTcr9
+m3Xm)mOX)|$WVN_#UVM8%8Y*<5aRdsAlVr)!fRx)ljG(v1{b8Ia_QbRFwQCN2|Y(h$RMp}6=XEs+!LNQV{GGZ-
+6X<}hlVqa@jYFai>Np@CAMKm-mYcX#(PIX^ZaW*zrVmC%NMo(EuVs&&<Z8uFgW<xh&VrfuWQ%^TdGBRUFM|4gtQ*KH%NK;sJQe<y
+UNk(aTWKeQ>Qekm7WJf|aL}N@#azbl)b3=AlF*a>7YDY|Bc{f2YS~qD$LQ`09FheqAacfg^a#mwFLUcAVYII08b9PZ{S~7T2S7J?
+MWOQ$FLNG~ASWtLMO=U-NW^z<HVpL{EHf~L1XEjwwEip7&OlU|*MQ~qAK}l9kSyxh1VN-
+E&ZCFi3RYg&DacpEmQA|p8HbZH3H*ic%XE=IlZ$~jLL~U1hbXIC`W@A!IS~qTWRY`eYYF21xZfh-
+9PGeO;V@g4GUo=NjHf>RIP(f5<PcmV7GHQA@VK7BgQg}COMM+gjZBA4~b7p!}Y&BS4Z*)mWIc_vbXJ=+sHFtVBLqtq^bVE%`M^JW
+TP&YMoL}q1fQ!`m{Z)PwwYBxzvZ%<}bVmVT9OnP>0Q8hzBFfw;AL~cwrLrG#sa%xgzSYlLHRxM~)NH}_Fb4WCIdRa1AP(w38OJ-
+6=V`V~RS#woJOm{g(R(C-;RY_q)X<2n}X-
+GzNL|RBnOf*n(NH;S<O+iOVZB1WfSx{wmMJ+)#S9xhwc1UP2ZcbA&PBl+iWLIx>N_0?DOJ7V&Zg(<DZAo=;Y(aK(HEn1xZevwzMM
+PRfd2cmhWnoT1dS_2>P;NtTSx9DhFik{7IaE+gY))=gayEKjQaNaFc4~SuW<hypc}PS;NkuqOa8q?OH*<4eI7~5mQ+RlFYf&~)Pi
+b^<cQSKvb82Kcb9hN`YivbIa!E2pO*Bb(WG#7hZZT9vaZ6-
+1M@&pkRz!4YR6|TpbyinadNf!tWJ^qWcT;LnZg*cZc4=~2F;Z_wMKX9oH(yq4Hdu5@c5zN|F*!jsN^)UjGC_25H)n5FVQNW9WoA-
+2ZAflcQeSa;Za79^Y*1!4RWeU>Y;sg<N=0ZfSzlFFG-G*aMM*PXFj{1AY;RLvGH7W`O+#{NaYsQ~X--
+8#YhyQcaByTvac4qjdO~wVO;=Gfba_Z&N>wybZ*f{ra!WaJNkMsRK`m)?Sw>4xUrBOJUo|jCay3OwLS->eX*NqiSVM3{OE-CPPh(
+4FSzkCfMs-g)S2TKfK{;)7b7^x+F-
+m%DOLb>5Yh!S4X=QO`V@GpALRD%xMNTq8Zfr|&MtNUqXlHs_d0A#zG+IS%P+B!aZFOW;PEt`aWN=hrQ*3BXZ!~H%ZD~PNVPiphZB
+aEbb~i^(Wms5GWi(f0Pf%rFZB<h>Sz$FWFf>X}R(5(cT1HJZEn0d<XhmmiRYY<#b8#~{SWIkgL19N}Ur~29W@mSKcX2s%Wp-
+slL^4xCGD%HnRaZhYWpQp+baXLsP-|B(XJTeENHJM9G)!_@FikdfH#T--Lt1ZZNoZy*cw%x{Ojcn?EmJ~jdU-TLG<j}XGHq}~El5
+LdS$bDTEpRY6Pi;mwWoIo~c}Hw%VQgeGZe?LiUsN$gR4p@YSVm=Sd1p>|IYL59GHN$sQCU$_bwg5EX=7MnH%xd@a!5o%Lrio}a5+
+&nH)%FvQcHDEb!m4{YeZTyb2vCnG)!MvYfUXgXf$VSS9oDVF>`ihG;>NbVOTS0ICnQoFk@L}T48c`Elqi0Y(rL1P(gGwG;2*_V>L
+upbyF>7Y)4o@aCJCUM@&*nc{oy0PdG77W;S?vVl!EKG-_jTc~faOPgiJTP-
+8}MdQ>wuYE4!#Vlh}YNmoK+cQ8zCF+*1^Lo+jIHh5D;XmW32WleE&Vq{oKV>fCxHB3}Ca7RKiV`FY|c20C<I7Dh@MMq>tOK>w#S4
+vBBEqOU(Hc>ToOk_kjW>+mzYFRX9a%x3TP*g)uIYxCyYBe}!b!a$FQgbpxFk(bhS$A?xH(yyeHa10dFltS5Wkz~cLuz_*NjO$<YC
+>vxb}d0zVohIDM|yEIP(gS!MM5)mSTSE>ZdWo(Qf4_&HAX~eLsv~vH#ss=EkSi{G(%TGX-s5HWkzH{MK^9iX-
+Z96cvV?$Nn&C|RBJg!P;^6IFi?6_P+?(BUr=apb7MtzZdNdKSXnblPF77zH)%FzNO(AFMM!jIN=|r6a78t1bW&quVoG{JZ&7(zP(
+^HGd1i4oNJw~WMsZ<OH+E2EMLAAGNo-O^RYYr1H*HdSOL%l`T3In?VRCm#PGK}LQ*&BlFik-
+=V>2{QYe`rwb$U2zYdK^wL0U0YLR3p-
+Gj(=xQcYA?MtV|pN?12xa5gq!W=S+RQE_!<WM5}wN^?O>EkihTOkYxRLqd8tSz0q>ZfkR5dN^TFO;S*7R%k?FPGUi4Y%oG}Woa^3
+H+N`wWi4!BZf0_Da#KxLL{2nOXG=+IaA#0aY%ykaG*B~2NpC@OMR`MdXLEXRWoB<SZDV9_GHhmAad=2nX;V*5WmbAgZEZL>Gj=yQ
+R%t~-
+cx`%WZBtNkR5);HdT@0!T1r<_dNpiMbVX1&XL)F6HDoPpLvb@sYFBhxY*jUHL1%epLO3~jPjq%+WJq&xH%2%!Q+G^mRbg2*b5mJH
+R%upMH(6mtOKD|ePi<*dK{RniL271aG<a7tc0y4&ElFcFOHwm#cSu%6OjLPJFj#mtHBWR*GB#*UZZmmGcSle|RdZ%pZgzS_dRSv>
+dRI+EWi4xOH+Mu(Uw1WmZb5QmXnJ%@c}-(uWllwEN@sO#RaZ7-
+Yj{dZS3zh@XnA&PIcPI_YEw#Tad>rkWoR~2M@(3FEp07#ba+`~GdXQbcvE<9H#0&?c34+2OGj!?R&hmNS8p>nYI;prFmiKKV>Dt>
+V`eoqSa3pgUv5lPR!&-GN={W+MK?o6bWvGkFhVs&cvfL`O-
+n^lNlRo#N@j0*Q(AFOV`EfIZfIq2T1!cHL_<?<O;u1zQblHSH)myLS9WP}NjFqVW=A%8byH$9V?lOvQgU*3VQ)l5GdMR*Z&7eESa
+>yXH%>WEPfs^rL{L|5OJ+D@L}gS|Zb(>ULRd3RGc8qDS9DT%VQWb@Voy$Ycw;m(Rx>SbWMgYEcXMJkRAe)BR%laLHc>QqIBHUBPE
+s*qGGTU6WO+hQW>RTHPBCgwdPGubGEa0=OlL}AM_Dvqb#*mCPH%X0b2T|sLpDilVPh?IYGyP>Lq=3}Qf5|eb5Ck$OKM+CUrSheGf
+ruBYjtsBQgkgvYg%7yVn=i|Fi}=obwM>@OIm7GOiy%hdNgKFb3<WfL{>3FcWG>MMrJp2ayT+VQe{C_HB4$SZF5;eP*gE$aAh@iYe
+9K&Rd;$+N@Qk7L1ko8K}Tt8XLfmCWieMuM>cXYM@ms*csO5mQ$}oJPIp&za&mMuPdQODcS2z;cUDPCa&tjhOJ7t^Yiu@CN^5#(Qe
+#JKQ#N*Pb#F9INi;`wZCOTdYiL1MOJ^`ma$#6gdP7KQcr8jza!PqoL{E5UV?j(vFhn;uY)DT<QbtKuIa4iHSVK8UVPkZ1L`iu^YE
+EBBN-$DMaY#*HEm=r<V{c?@R5&?vax!sOFl22_PeD~dFgQeGSTtgGO?hiKcr!A2PgX%QbwX8bPG&|qHbrA|H83+ZY-
+(prY)(ONWp8?CXklMMEl5dIMQn6tO=5U!VpK6~Oh`8}SV~4`UrlLNNmqI|a7{KhIZax3OEp<oEmuZ&R&_>fYj|2VO;KoHG%;{DR9
+IJfWpY77H+XbpFj-<rIc7zAct>zbGfs0-
+NI^4SVpLO9S~PHKM0r_RR6$5LQg=8=YGZCmYh*=POGs{MYHD#YWM?)_byrnoN=<8FR8~n*c~eAeHdi!fYeh3oGD}WVRaSRIFg0jZ
+R$6RSZ$fr6WHV?uN@iI}b5J&6V@Y8)a7sdXGI(@ERb@t4Rbw_SMnZB+V_7yrHDy^(cu+-
+WL2PMpcR^`tT1`Q6ZdY_oPE|uQZgWC#OK(k3HFr#Da$jggPfB)gH)cgfc~Ew1F;z@La(7p5K}T*iSZHlGb24jVQe}2=H8^urOLc8
+oFh*2xZAD9TX-G75bYw+RMN4FOWmRWQX=!&<S#)w*HE>x*Z%=q@SaVu3Q*U@da$!_Mbx3$$O*C0IV{}nCH+D5nZc;TxZdg-rGdFE
+@XmWXREo(SqWM6JGN-
+|_?c{o{TLrG9`Z#YF+baZJ~W=(5wG<RiEGdV3WN<m+Bb!=ZtL1JuiXLCeNL~c%HMnZT|cUNdkLtk`HbagW`YgcGXS~N3LPD43yc~
+DwkSXDVjIZ$*^WM*zmWJ6;!Yb{}QXgE1AYd3L3Sb0oXR$6FZX);etHBMP!Hh5n$NOxLFR5wO=Ie15EL`FDhPi$&>HFH!&QZja7bv
+999XkS5OH+geJd1P>Gc6W9)by7n^c{g)sHE2yvVr)cJS9D}zOlW9oK{!QaGG{GVXE8xFLvS@lQDI4EPFhbmX?Ra*MQeF5YBX>-
+WmaKJc2qccUs6V9PfbrXXF@bHcS~PxL~2A#ZBj>5Xh$?{PhT`aWNCLfYBPC9dTeQLMsZCrcV9zxZZ%F%YjHMBaavDmT4G95SYc2w
+YDGCxcuP!KS9LjGNOxFwbwzYTVKI4GGdNXfO>=E{GjMKsa!)f_c5GEhW=BkQZ&g_}XG~R0Yf)cUYfn;YaAQO;NM%ShNkLh9aAa;#
+NicOVHCS3{OG<NOSavftSYlT;LTOWXNJT+4WkFgqMMhXoRbNIldO}cIPi{75SV>e%RAx3uEpRedM@>;-
+bX7uXX>Dw5a57anS29RrX-
+{i8V@5J&Q%*BeI5bsZY;R6_Sz%{vY)e{Ha%ov#c4B%@SvglVFlIwoLrFPgG;LH;R9|j2LStVxH*QUCcW-
+57H%~))Y;SUNa9=@Jb5TcBOHEK;NOfanGJ0q&H)eNmVrNN2Gih2hSTS&BRB|_WQdLl9W@t`YWHCo$HBDbLLw0&$PIX^2cw}yIXjx
+fVT2@vyElg8dGgNJMcrrI_XE9%Rb3{u}Y;#FUR&Yl|I73-QaAh}SIa*d!dRR77P-QVNT53*cS1nmGQ8r6Vc2-
+7bI81Idc6nG@dTmlNa5rmbR8M3|N=Z#OSZZ1~Rz+cXOh{N(HezE{Hdb?WY<WdtW^O|`GE8WBP(pTgYfejcLr+9mRdr=lNM~wmP)$
+ZcY;Z7XOE^+Fd2C-*Mng4JHFa)JWM4x?Yg%bbQF2UoYC~{KR#kQ~H*s1<I7m)$SV1*5Q89LBOG#-
+*QDj+jP;@d#EoydnGHOROLV9vAPi{e4P-
+ZqmEqO{dNL52iWHoqERAn?*NKklIL}FuXa7#~6Wl481cQ7(JYDrm0QcY4VRd6?MUr=myad9v=dUP^SR9Hz)I8s+RZhBK>PDL;{Qg
+2Ldb2CdrMM_OmWp-
+C;Nl#EkG*?z(OHMXsVNYUNZ%a!yL~=(=ZB0*bdTCKpML|JwN=jrcQ!Q>nWNtP}YBh5+Qh7p7ZdPM4OKdGQVNGglP-jt2LU&bdO)@
+b^dO>1OGiqUDOj%fFLoiB0P;FUcK|@k>HE>O7bTLd(G<I=#bX90rW=t|~M@v;uGe$T>N<~>%ZZ>vTcXv&9VtQ;uK`lypNHsQMPjh
+NAY-wguIc9cjWLR24VKY=|Emc%mPgX-tZAV!}MMN<*LQ*n!L~t>AFm`ipGHO>XHAFU0dU$a&Xn1Q&Gd4{!LQ_R!Y)o=FcQ|S{XJs
+~Lc6vuPLrgGLFmzXLRdi}fcw|L*bv9vGS#@PnIAwHGOh`0vO)_p~QAKY<WoJiCVtHjVcu6)zUvo=NW>#8LQcG@nF?ly?MPFJsVnk
+{~Qej$1W=M50K~zFnH)mx=FnLE*IchdDPDe5_MoTzIN>xWnc~CJoOi3+tb#h{FLsB?nLQFzOZfQkGL~%BBS}-
+?eK{PW=ZE0dxdQ>fVX;4u#d3a1xXh&3XHgs(=O)*Myb$UZ=YD!RKLTynpc1coka%p5vHexkaGE`GZbar-RXHr;GGir5GNJmsbPEt
+o{T4q=+PiJ|0NJwmKS!Hx>R(COTLu+<yS9U^CNKQ6%RA@*vF?LWbdUG%|Ojue;SWHqeIB0Z1MrL_#EiFlBH!y5uPghZHS3*itcr|
+rsa%D|KYk6&XMr<-wc5gRmMo4XXT4Pf&XKOiQbU{yfS4D3vGI~RDZZlL&crsXUVMs+yYII0UXklq&b~tlvP-sy!Eom`PIZ8)ZPi;
+?5Ep9S;ICXVwI5To)YG`9)FlJ(RNJD94H&J6~IcIrQId5`$Mp}7fX?ki}MmbnGVmM}Zbapv2I8ReTSTHm*R#-
+VvQ*<y<X*f%5XDv@xHZVqTXmWW$b8t>$O+|QUI59X-
+O+;i`I5kvna#uGkaaL|bWlwBlSTZp=YfxlxPd0WzPckw&b4*TgPG5RUHAHw#T3>cIdT}vja&JpePDVCmaZ5vGM{;UxNjFDoax+Ft
+W=CdnZdNi?Y;|96Z!&K)VKp!|S9MivK}s=BL_<h!SW;4CX-qb8O?h-ObS*YUR&8HIdNo=xcT-
+PDG;>p5I7TsSLREBbN-%P8c`a)>QC4b9WlVBoV?k$VZf$NeSW|3mYD`yTYgaURNOUlHcuO-kMsZbRXHQW>SYt3jMNUsjQ)+Q<F+x
+skOhi*QOm}rlXlrhBZ&-6?RBK^!T24-
+EQ&u!fNOv)4FnV}QPcnLIaAikiLU>|iV`5BHFnK{wSTbRDL^n}LO;KY_PggT)WjRPvVnb_dV`gGfFi~G`RCq*qW?y(zF-
+}uzZ*h8cQ*%o(RY+QOOHVXkLs~&}L`r02MK?KiP%?H@N^f~#bZkdUHBNMRP-
+!(%a57C{NMChWHEwWDWJpR^YgcwiXmWNkSy*jDVPR!ubZs|ZYC>T$LpN@9cWX#kFhfyzYI!(pF<)+PPH9tZR(erkQFc#8ZB%tcW<
+_O6OE@!iYi4d)acON#F-
+vJ#Fh^KSL{&6Fc}6i<a(Y)vcU3fIcS|%wOmR&)LTyW7aZYSlVM{YMRWwa>Og3v$X>vqqW@~v)N=9T;Gc!YVb2CzBYBWSKaal!iLN
+QZDWoa=nQgJqKX?13AQCC_mdT3&HWJ6IjH*sM|R7zM<Gg(wmVrw%>b#`<uMQ}MvLTWilaAQtFNiAV9NkKDGMN>9MPiSpWWJYXrLU
+uDuWHU}=I7@PGSx7NUVL^37ayC*!a85B{WH47{X=6!NWo}1VXGU36XDuysZB|TJWm<SdacyQTc{6rNR7ycIc|tZcaxzy&QFcO6LQ
+8pcZb39;IbvZ_RcBB}T61DTGG|d_GE^`^a&LE6W-
+U2Ic5`|`Mn!OFK}bb2Q%p;EL2yt>Ek|;6aadY5Z(3+kOm#R&b~QJ0NmynzIb=j_S2R~}LwZ+eb!&EdH7#vML}x)#XLELSZ8lR(Nm
+)-
+(c1Ad4MOa67c{XTmSVCV|G)zxtYHDj@Uu{@TbwyKeSU5yVd1o+ibT(RKWNb%LRb*&XHD7vGM{hY=c5PozEk|TfT55DeFmg~&Hfl3
+6dQviFXEb*)IZ0GPcST2UWjQf<S8{1_VN6MHR53_OVl6jpRdjV`W^-~iVrO?zLS#jAb#P-
+}Yf@8gM^7+iXHYU&PeN!|W@~9tbz@UwZ#H&FYh_P2RB~8mdP!nMX-
+#TRR7W#zPjW+2Oh;3BW<gj(W@t!QSY=8va7{2sYG!$JO;=w{b4+nEPHJCYQ%`7hb6815X;e}%OgTtNN@s9oWOGerbXY@XGe%liY-
+UI{b#`i5aY0ITaAj0>F+)pKEqX*kGi^~&GDI|bNN9O<VrDdXH%&5AMPX!VUsZQ8O;15Vbue*ZF;+%5S2=iNa(Q2AL}g`8N@YhdYd
+K~{Ibk?hL~B}3NLp24bTd{=LNQiGV^d*JYgs`@UszRgRcTsjLPL0IayCb5ICnxpQdviCQ*c#cL{(BxbxtsNZFn{?Pcd(BNq13dP<
+D7(T2XdbWM6h;Utf1IK{!QeQ8qJVGIn}YR#-
+DQZZ%D4G;ug;P*PuKYGi0PYISO7d1`o1bTl<>X)$3%L`h0oF=}vfd1hr|H+N?>LuhbDL^5h+HgHRAW@2A#a#nR=MNoA%VsS@8F-
+mnsF;I3vO?PrmO<6ZmPfSB}adA;Mb#Xy%XiPamZBJ8EP)IFpK~GX^UrcULUvNuvFhxW%QBF5hc1liPc}Q+CbZ&1pT6$_~V=XyjY(
+`LFMle}ZbaFXDQ8;XIF+oOUI73cKM`mAjVnK2(MR{g*Y;$i&XL@KyQ$jalPew&fYj#CzOmt#VOms9>c4JRMQc`SLa7R>YY&m8^R6
+<2%F+){KFj!4DPj7W_H#lZwZ8%OfSz1+UWHU};cTQ|>N;On^PHb>rWnyhLOf_{fYHM{fS$S1bZckK4Y(_+7b6942Svh!TR5)u#Ye
+iQ>NO*KXcsE#aVr4~GOLsR}Vn}sQG;wP&UuRlYOEhh8OEfrkHd9Y9Lq<4HT2N>$PD^!cW=T|JV`@-pQa5iyVL3N-
+G+HxSUv_CydPi(_VliPxWmZg2SV}cPMq@=VLUcKAbx$)hbV+GaLrzsRIC^YfW<y_ALQYXmYdB;uLU>eKSV(MBEml@pH+pMDP)98@
+H*Zp3VN7^AL}zbbLpgJ8STQwFSyWm@XLU_BMnh69R4_GKWjSd_a9M3`cyxM5WHebfRdQxIR5n33Pk3rsdSq}`Z)tH!aZFH1WHoGV
+bxCq_WO+(&d3kqLcuX{FNHZ;1Vns<%YIIL<VpVTWNKi^RMr~+lLs(`{OF2_jY;$T_Y-
+L1qR7PS^Q+GI3Oms<3M?ytLLP}0{Fiuc$Ek<lPZbB_ha#=HDIazl>IW>7~Woda?Z#GX$Zb(IXQfN7OOjJ;GQEXvLO?5*}PBT+!X>
+3DpaAa<HP*^!IG)+uVYi3JzNK9xqG;>NrNqS9fcXM)7K~zw6W>-
+aMdNWZuXhcsrXERS>Emv4=axiO6H)=OhSVlxnY*b1uUt&^dHD7dgc}-
+tpRB~~7aanRxF<(hTWjSVUZCFxtRCrlXWm9WoVL>f%MQcSvX>fIUa7=hLc`<c2V^LOhICptwct$u@aAa&mPjE*qN_A~nNmEi$R5N
+oiQD$vzEp0PREpbF@X?In4F+*5ba%5~!Nmxd4LrQmJG)8MkOGY$RQD{h5P)$a1G*@>;G*NmjFm6R(F<M7Za%3=UWNb8eP(fcUR84
+9!Fm_OOZ*NyiY%NV^dPYi4W^qkHct>h<XjpY;OIUY7Yh!aXX?k`_W^;2fI7~QgY%?@5Nm)i~a9>esae7BcS7~xMOGq|aPghViMMG
+a!cTq}Wbw(|7W<p3}ZdGn|GICHgElgxsSYmHiXlP<#ZFqHGR#I~?b!TfzYb{K0L{3;OX+}|ZNM%e*WH>cwW^hYSMPf2!X>MadR8l
+faFk^5;WNCVBbXZkcT4ZKtM>kJ-NHAq=Zf`VScx7*Ka5+>|F;sLjVMcFoctlHPLv%%Db!I_RO;&e7VKq}>T1Zk;XlFKKYHLPpd2D
+JyWid=>d2DnzZ%a>gMPg!RXm>4Ed2~)<R%2RpN@{vyT6I)mNmWirH$iw;P<mK-MpJcGc{xpRV_{WOZB1uIX;n^3PG>Y<F>p~&a#T
+1{Xf<kQO=(VROfhOqOEFSoPIymrXL&(kPDXEPRa0RwRB32pZB<2XIA&y8R55v4ZBS%tYdJ|(Hc?G2c}P}RdTL^9T4Z-
+LFi}W!Epm8gV{|!DG+1XcPf0j*Omb&9L`r9RVp>^WYC=MCL1kY}ZcJKrZAUG7H8NB-
+Gec`vMrce(Zgnt7a$0X%Hbh2oSxam)NqAT-OiFZWF*#~vFmY&8N=-
+L!Vna<yc1dtYT2e@1G;(EXV@FjpL3L$EPDn&%Yi?6xO>%c*L`!8;X=*uEZZ|e+QE^c)Zb~;wW=l71bWJlyI7U@DOhZ>lMQvtdcXn
+A#Qek*-dNg)rWOy(!K}=a{PC|1tEqHfRIcil?cw|R0SWrV)MMP*}Oiwp;Yd1`8GBj^-b3-
+*`NJvO;Z*DX)S58Mpc4$vcZb~giK~hR$QZ-
+R#bVXujYD7_EGgfn2VoG8)WN}7TYfE8qXLB=OH*!ffWHdoVXE{YfUr<puYgH{&L{Cy}b45&7O>SsfZe>a`a!FJ{Fl=m7F*tNsZZ=
+a<GGS9{OJP<xc|vt&YDi*CR!de!NO)g$F=B9bL^5|YWno%hS!hOjT47^aNN;3DHFRxMNK7$$G%ZPbPd8{WG-OmXb5CbSYh`v~by-
+MSG;l_CLNYR0Ml(5LaY$`vRc={LZDCY(WN}I{abt8tL~ue#FnDA}OhHjrc}it6GfG!$X<vAGb24*fcUp9FVQ)n;YfNT%Q)g07Q#D
+jXVM1kREk<T^ctuQAT4_c?MPX$*Sy)qAVKGWVN>O%EVsK1tG<a`WGG%vYIb&)vOlfRJLTou#GFmq?c2Z$iFllHxY-
+U7dXH`RMPjF2&V>oeaHAXc;bxc`yGFDPXFl1suVOefRYcN+@Wl=#lVR=JKd1G%kWoSb;OG#vQMsQD9WN|}fP+E0!dTdozGc$2^Xj
+xZFHDzUUc~oIJP<3N+G*o6yO+<BCYDh9MGjMuyc3443R#`(aI9W4uM@?@>dN52#MO05rH%MefOiXoELQpM9R83|<S!hy0S#m>mS!
+hi-b#g{aQ!Q#XYDY~{Q#eX>c20I>Z*x&cPc=eVYjAcqLv31OVpvB-Q)^2@UvWq=R7){gPi<~%T1!ezc2rq-
+b5~YPVQWlhcuZGHVQV*6L~T%PH&1CuL{BtPHFaV$b4gJ$Zg4kAZd7bTdNEI8YEf5EMnXqLEmb*pcyVi5H#KrGH!?U)b7D<XGi@+8
+L1;liM{Y$`NONLKNlj~SEjUzUaV=_MNMdYCEmLo8N>Xesa%XT)GEZ4|HDY*BdT(P|HC9u1I6-
+<<bx~7wOL|jqY%nrnOGr>}N=r~PL18s|baZ)ILRmRSL2hDZRyHwjElgEVNmf)fZfP_&V@i2XUs+>$Ms9dydUi5lRbokTT3KW`Voy
+_fazl7CQ&wbUV=X~WRX0LJV|p+|On66eY(-
+&tcWE>>PBv~qcuGW3Zg@sXF*09QQAS~8M`b})Q#D0$Zgy>CK~8LIQAtKiHBNF!Fi|%(cT#FWZfr(4G(to|VM|CYGH6seZEHeSXmU
+1BT4{D}L}D~*T4gOZH&1zSdNW~XcsVv>VP8~2R#7%>GFf^|F=t0kF?3B!STIClbZ1&-
+a#eaXY)f=AOJ+1^PH|K<XKYb;Pjpp5Pc>6yb47V<GjL6CUw2<YaxphDNpxyXMlfnLF;Z?$Nn>VGSvEH{M^sBmXHQv4N@j3PVRCdz
+bXHV#YDiK|N;F1qcQId5S6X;_P*Xu_b2V&JH#9LcMrlSzQ%6{BRcTRWRZ=xfGe$&AYfxuQOlE9yNjFGvOJhcEbx$o{Z!lIZLSkP^
+dTm)rGg)#@Q(sLqcvDJpGDcG}ae7BiId)DrQdV(gOIKq~EnihfQ&>i9cS%)HXESVXWJga%N;hXsR!%W(HD5AVZdX!uI9N$zb}esI
+WN1NfHDxhaYHCtBH*{}OS7&x{PdHC9RaZ@POffWCLpDS-
+a7kh}WqE04Ygb8dPj*>UcSl!IOL<CSWoKq)FgZqXO*U&dQ$|%}XLD;wXlFHLLTp$tLu*b;OiM{IOIm9}LRD#PRW&qeNmX`XGh}U7
+c1L$~Y%MfSOiN`sbT(I6SY~23QAIFFGf{a#b}=?>ZAw8>NLXuRbwX7`cu7T4WMyJ?YhyN8H*;+*SaV-uOJr3}N;5`kLt%1rG-
+*g*VKG5hbWwFpS~OWLLoG6CbWm+=Yj|~GFj+=5F>7&jL26TBc5g&PIdf<=c{65JG;T(5Ls>OYaY9g6N-c0tY%pR}V|P+;XjE-ST4
+hdoQCVp*T2@3fSul53ZEr<OVl#CyFj!|&Q%Olmaz=G?K~j2QHCT3ed3bhob!kIwWo~P8OF3{jGIcpKd2=^QWKeBZQF>u+I5%lIVp
+%XUWkYf@VL~=%cSkWWHfA<TYcXzONM=kkL{CgPK`nMIW^;6Rb2B(}El6c+P%}tDc5!z>Hc>%0Lu*HIQ#oc<LUL18T5EAMNI6F`NI
+^qIc~(bGO+spINLNuUQfy{tRd9H2cXn(!T5?W7Gg(V9Ye`aMP-
+S^~Fk)~sQ)e+&Z!%<cS#EA;VqbDfZdzkyWl>0DQdluGa5*q$YDQ^9MrvzCG(}c3b53|qFla4oUrlO6Z+S9MNn=iUc2#ymN>VUrVo
+z{-cXnelY-B}aUp0AbO)YgpRYzepS2I{`Sur+OX*W<-
+YfmjRP<3i;O>9L>XEJM1Gg32ULtjuuH+553S9dLURb*jKT5nBEO;k&5NpmxCXlqGOYF|!HcQZszEk$N(PDe3SOLKZ{PH%NfXE|a=
+Xm)Q^ZB{UGWL9%wSx8@YSZQ!+N_tdgay4#QRxx2~V|ijWFh^rZN=8C4QD$~mGBr1DP)AsLRA@+9ICX7hFgY!6N@`|RYF}Y^b2U*i
+OhR=}d1O^KPIpdeIA2ysaY<!3XkSG#V>e$nG+A{=Wi)wMUvEiRUuJJ(VP`FJPC{ieM00I1X?9OVV{dCSc1251T1i7lNJleQMoDvU
+Rc<*=S#@$uI5=Ntcu`bPNl<QbLvM0+GFmfmMrlDgF-LYzc4SUvM`KJ&YB)4^cuQ4rS4>t)Q$ay*SWifALvJ}yX+bqOQZqDGa!52~
+F=uIUcy(z^MRQM7VNEo8Xku?)HD+jPMRZC>Q8#FCaYIZ_ac*o)PiJQ>P+>?lN^EO2Z%bBIXhB~|M@cv`Hd<yiG;Uf)MO0Q#Q&&q^
+GDCK5bZ<*!R5n&nc2-
+DIPi<FAFiuuddQe4GV{KA&a%XHcc~wqdPeFB9Voh3Bb9zZ`Zg+M$Ltj=mV@OPKX?S%uN;6DHb#_EVH)BtAM^jHiNjXYmR$o$Bd1y
+0LbZRk7MqgoNYGiO$b8UA^T5nf$GDS2oXiQ3GQDjR-VPADtS95S@Hg#uYc5z~AM`u=XEmdi8XjpARa!hkaZB%JeZ&-
+R&bT%<iN>o=@GGtU#SwwhMbVO=vLS|xmG&fC1P-
+bROO?pXFPiRX>Xf1bTNj7z4IA=IxMRR6hIYMhUHb!|lbZ}QNOII**LSZ#zQByE(Om|Xkct=h{ax!0TLS=MMRCQN$Fib;kWNs~HUp
+Z$)Gfhx>SV3-cL0@fQbu?*MSUE9JSvNH}I7ewTW^`ILN@hn`Sw?R-
+W@0&QQ&)LeNN_D~Fh^)sZbWoVLN{qNRW&VjNOWs4IW{>;T2^Fua!YSCGi7U0X-
+ax@d2VqwPc?0FNqJLJZ%9~FOh{8#QfyFmMM_0fIZ1kQcyLQOO;k2dYb`QFNk~g{Z#Ye9Lojz`W@=<)MNf2cHh66<M?q<MOKeP3P(
+ooya8Y?^P;yLeHBdD{YHLPQGjB+0RZwYcad%lpa7%SWPg8GZc1dAMMR`_eFfd0oYfNugSx|OmH)&35c2{UgRx(OAVP{n}Xkt%mH(
+xhORAORib2C9zb#_m8No{LXG*W6rI5=rpWJ@hAI5{*-
+SZHueSuHR#I9hluYhpxCM^<TgW>a@`H*HEdZcuAXXi7LORd{W9dUkU`M_Ex}ZfHR<L_$L?LTyZANJlV6M_OnzG<i@pNpX5#R%=>W
+ZBJ!lHE}dHNJCC$S57!sWOFi3Eox^<RZ22pdQeeLS9w}6W<qE&QdnelZ(4RlL`FnYMR-
+zVW@1BaZZTCkVMb+PdUjz~Y)wjUOH(p7W=?ZiY<EmyG+{zZO=oU6En;tJW>Z-~bY^NsLo{kKHFI-FOIdC+T0%m0W@=S+YD`c#Qde
+|MP;Nv=O++?PY<EdBS}ik2Eo)&)Ep1jeaBOOGYd2CtOJjB|MM*bINI^+NdPH+DH#u~AUw1=oR$(@0OJ_4~GA%}IV|XoCWllslK}c
+;$bYW3JN>fczF*Z1IICX7tGgmQrM{6~8Z*4J1Mq@NIT4ZNrWN1oLb5BTOd02W_FgRa#EjdC;Sa>vQP;7NHF>XjnWmtAvM^kAyL_<
+wTXhl{@Uq&-
+YVro!hXf<+DN=HgZXn06PZE#j}Ni|qVd0#|JP%t++VoyXlPefuZPEt5nRZ}rXGh%5<W@~LsaCt>(Zc|K4O;kB;Nn~_-
+R8mSvN_R*yI5ajvd09a%PjOFXVRJ%xMoL6<K}T{eZbf29Z8K#sVnZ-
+kGcsvMR8w^}cVSRVH9~E1b}~0wIAUaGUuSl5L19HXWJYURHeym(G;~^QLUc-ZSaxA+L~>*@a!xT=Y+_MwNjX?UPg+V)XE19@Nm*k
+-Vs3C`Y+q7eWNBGiP;XjAIbw4yW<^+8UqdrUZ7p|3LSb!UM_*NMPB(K(Nn}-bcxY-iRb)1IIcGvMHF`%vZ&6ceR&iEZO>A#)byQe
+&L}^M$a5QH(G&yx+Y)vp~QAts1X+kn#ElD?VbaXXSZ!s}-
+R%%NzT1R(LI7)hIV{lk4OH4;(MRRF0Q#N^XEkRFBGGt3OFm`HLRxwv~dM#&eHf}I#F?35ZV^?%TLsn;LX<=wHb53qEWK}S3H(zvY
+MmI4nHghpBXhT_KPD@I4ZBb87bvJBmIcsoDcr96Bc`<8JR$@$XXD~@MS2j06YArEGaaeIrGGcX8WNS+?OJQR-FlJYBZ8B_RVnS3w
+Ml&`^P*X5-ZF6)jWHxGJI51f;Gca*)O>s>|RZ(;{Oj&U>Lu+hML0DsBG;36CcvnzEYDIZyOKUiIPBcYFI8Ih-
+Q+G~CVtQg{dPhrRM?rRCQCBr?I6+Z3G)XXdWL8ftQEyOWb8>n&SWawLPc(B(Q+i`}NK$5ERV{aEHA`A^W;r-
+EP%}7LaAHVkL}PSPHZpBUQf@Xma!pY&b2(NyPIyvSS~P2EV=ZlQa9?m~Q8Ywrb#q!-Ml@<IP-
+<sVGjeS<GHhg2ad&Y+XHZa5PD?m2bT)B#W@=SLOE^+$b8d2CICXJvFi&$Zb2Vm6YfWJ=F-
+d4@SYu;MQ&mlJa!^TOF<C87Oh{5`Yh-jrR&YvIYGqh6I8RA7YAsbcc3M_yM>1qsLPkbrL`h|4b!T`>aAZVqXiqasSvFO1R7XcwGc
+s&rb8um8HaKN=SZI29XF^y=ICg7BOJiqDFkf_UbZS9pWH(1acX3NbdRJ&;R#I0vQd320d2%gCHgQ*DQ)zH!PdHV0LQGFiId(EtdP
+jLoVM$gsMM!aFd2@0_WM@%Ga(XsuWpZ^%P(pNbbxdJ1Vl8i9M>H`uLr+0XXmC$6RdZB&Yhp7@N;pS3MRiJbPjW&-
+R(Ux_PH|CdWo$B9cSBAvRWnz5XjNiYOLSy0Xm?g_SZzsgb~Z~)LqTC-
+T6Z^8b51Z%R!nd+RAo0pI7U!MXE}ISNm4jMcx_fqNJ}?FH*rZ?aA$3FOE7v*PD)BmIY~=JT2wVpLS}MOMm1AYH$_@OVPtDdcWYO3
+IA&uqT1QSqIY>rsX=F)hR&8N4K~HUAH(zQpRAFf}ElX-
+;VP;WBPiRp?NKi9vOf+&rWLZQwHC1C~QaD#JM00sZIdMXIQ*LKiZZa)cUvxNbL1SciEn;MIVpl_JLuzz2LoGp2Qet0GYh`+ROm9L
+}a%WO$Yfnl?QEF;%R7_V<ZB0~XS3_)Zd1G~0RabK~QF>NMT1h!YFlb|HVmMM)MP*QTHfcFQT3T*nH%2#UOG!v~dS5haIYTlnXEke
+QF*Z48Zb4XBSx--TQ%f;tF-~ttcQ#RNLS|t#N-
+a=HXIfEeLP~H_Pf}8JLuXZ3QCdfEQY}w&L|QFJLQrxxNH}PASYc{ma8`F}GI@DlNltn&HA+odPjoFsX*qg0X*gd^V_{lKL{dXCGH
+zC5T2^s2ZB9;YXGmm7H)wTMax+$6IaoJsWKK6}Z#6S+YfExyNn}q$R%L8oSuj>DK`~@&WK>pPVsvFWP*_xKGFD7fcS=(*N^n(TYc
+o+YH*`-yP&aLFSyysvZCX-nI5kgic4Ta1Q)X9rS!_r{HAYHUPg6-
+~HEl<9ZdYh=dSYZXYk755RCQ}NPH$E@H)?8OYDQ64Y&3OaczR!CdNMOJL`*_ZcQ|ZFQEY89adUNKN;X4vGf-
+7%OGH^gLv3_fRb)9<baQ8OS#fnuLw9p=HZUzzLQgg}Wiw??Mr?RrM|Cl3MK@M%W@1B4a8gooR8vo5aBpj8F;QwaR(MTjXi9Z3Swc
+2xR(DW%Q%rYdRZ34Yb7N3TcSuq}Ib<+PGfi48XF)kmcR6QeNL5W$Qe<m5WMfHmQ&m!UXH7Cva!PYmSusOvOjmb!R&`EiI5|UDR!U
+1!WK&XANO*H|P)2fdF=b*>a&vZiOfo@uV|qbmK}0Pub4X)(Z)bN^W;k+6b$U&AW>id1Pi0Rva#Ku1F=#n)Lo!!GVlz%}Ra1IeYED
+LHK{iKbQ$b%cH8n>!GBQDMayf2NH)&=!QD0XxRWe0uN<>3WR(NxFd1Nv}PDW68NikA%NKkP(PftZ<RbyjTO;mVQLsV*YNpDYYEn`
++jLtjQnZc;R2XJ2D5ZaH5qa8yG_OJPP)F;p~7P%&muVN!BhMOA7<cQSEQP&s#0XnAvEY-
+~tjcw%Q#F+yxnIWa>wVRBhTRzpWNXKOWaaye&4LrHW|b~80bNH{}wa%*%lQ9?pwMl($~NmXG?Fg9#KF;XyXHZ@~IUu08ib$Dn`HA
+y%#PfTuKUuH2;Pf$rsNoRRXK}1?>HBEVWY(ZyNWOHI~dQ5p=V>U>1Hdb{pL1|hxZC5l)Hc?q?Gev58T5wJ{LUc<rN^oRfNo!DMQf
+6;4HdJwIbx}e%cQ8XXacW9MQbBZcL1kiSPEuoeF;sO~Ye+{pab-
+$)QB`_xOl)p+Q%_NJHe)w$L}O4jXiacQUpZrHMrt=SQFLp0LRff3V{2<uWN=1Nc~fasXHscdH(z8{NM~+JSaMT#Ph@XyPB>3@Ur%
+FHF*s9lK`>=XQgSzAL2ht#GjdR3W-WAeFj_G*UocK}P-
+=KoM{ILNY;Q<rHDftpRatX#c}O{HQaM6ONk=(Bcx!G}T10bKGB{~SaZPtONK8vib8&N7R8&KCMKgL&GC^c<b4*D?c5-
+k>WN3P3Q8PtGWK%dXL}PS8bVY1;aY9O8LQXa^M^Jb-SVdE4X)t<Ia%ER(O=N6TLs)TWLr`vOI9g_AYc@+kW@%MsM0I3pQc6i!d2?
+krY&LF1G)YcaYHe?DXl+DaMPFh{XE}9GId)J}Q%7txHeXV4W_M{;X=rh0GEX%@ZE#a~GE8PqZBtojNOpKbL0WfCPIhoLY+6xCcQk
+WQS!Z-_NK|oVRdz~AN-;ETL2+7GH%~=OT4-
+ceT2?nfG+8)sPC;ZrSw?GXPe@loQEEYIN_kUjUol5XQBFxkR%%mpRAYBBYEMXNZBj6LUuAbzSz~TeSZZ)NNMvDhRySE~P%?BwQ%^
+^AR8%o=HbY1@acos~XG%swb82f%NH;`NPFhGgH!W66cymZ<bYWOmG(}KZFivnWXiHc!F>G3FV|r0kV@*$KYD#feN;ES~abZSZIB#
+xDb5=}cbU0;0Fk(h(dQDYpYceo6a7%7lV?#GkG)QSfHbzQeZeeM1OLIYNS5as!N<vvVcrq<oYDqX~crZy!LR3h2QdLJ#bu~tKP)}
+rPR#7-HOixNJOkY-CL@`Ktcv@CvY&3XgW^rmZM{hMub7)gFR4_4YP-
+1dfdP8D*a&>n^Zf0p~PEJKREn{akMmbY8az=MYG&XHGcWQHIRzzeuQgdZvH*jWRF-TW$N;6h#O=VazW=By&YC}j&aY;9CYe_d$X;
+xKGYid$gMM+I`S2ANVGdOZ>H$qZzWnV#AHEd~UHZej?XKQbALNIq~cuO>HX+dmoS!PacPe^kzLrZgEMQvg-
+L~b}^Sz>B;Qg>2Hcu_5PGgM<jRaY=$L_t?;EqGX2Vrx`FXmDg<OfXbsOf)uYbxcHGXiRK+Iaz0US#C>Wc1d?dcVa_&OIK5OT4rTI
+QbR^*G;~>WH*{G>Vo6y^SXxSRZB=hIGg>rpa!pxTRZ3D*RaR4VUv^SxS44DHYcp$XW@K`8QY~q9aYbigLN!x&c42XNb7XopMM-
+CJHfvEWOi4jRcur$ZZBTJ?IeJ-EX>w|GV{UjkG)GlZZgM$uc64(wPf}?{H%?hgNG)|?S9nJ>a$!kxb8&GuL`FhMT5D-
+%Ls>XVbx2}WL1R`ya&>w^bwn_FR#!ncM{ajwb7XR7cr8a~S6NqMQf_BsGIw=IW?yAOHDqLIXjw2wWH)kYSWq!xRzyrRW;an`Lr-
+{hM{#FWRXAl#GEitSGiX6;bz@3oQ&nGgc2Q$gWHnK6a7sB(OJg)wR7gZMcwu2nWl%FoSyp2-I8a$Jc{p-
+!Oma&#QFlpgc2G7=L|S)hGca0LI7uy8MQ&_GV`@rwWlV8+OGPzPS9o_fZBb)cY(jHwcVTB)XJTqKH&<dUL1b}3Nia=RUu8vdLpEY
+nIAbwlbTc$lLriseGjURBHfu>iIb?QtZ)sUrOJie8G-fe1Losk<G-^&_Yj-
+s=dQmV&a(Y@$c1Bb|LU3+PHB4_YH!@RgZc#W>QcZGKb2V93VMSGGb53SuI5lQUZgX~2WmHjFYj{vqNmFB3PH!?wR8mGbRCZ}iYd3
+ULbV5~fQ*lveT69`8V_08OWo$@dFkxXib6IP6b8K>Sb5=_>O+_<uNM~+nI9hK;I80D#Xmmk$XhuX|Fhxx`d2?b<UsqBsZ8LH-
+NmxusH+gU|QBF#3aaU_ZQEp>MXia2nK~+*sM{8+ycStgNF*H?TR&6#^IBhjCRbMc2T0&P^dRBR9L2+tnZB=eYW@<HJcW+2BO-Xe%
+HeX9iW_nj<bx>_<Z$)k}Q+QfvO*cbKZ(1=mPiHhVF=A9-
+aWZvKV^(rgS7m8ePGvboHCjbYWJzXbaBOo<Yj`a~Ol?JLS2cHdIATs%MNE23P)<TgG)FL4Fl|yYK~HR0NOU$?H8(VBa78&mP)1r#
+F=|M6G<j@yMK*U&H&0V?P-0d^Ic_phP*gE*V{%C{NjPmaOJ`qSQB5&yN=j2`P*Fj8Q8-
+vmQgTf*Oigc4QAb&3QD;$lSw&=TPeE96L2GtIbxut|dNgH4L1R^UV^efWL3n6aGcZVcHf2UmN_b*lbVyBgO>}26O?PocO)@xiO?q
+){Of@o3OGi&)V{BqAOH)};NkvjKG*wwbIb>K!EpS0NR9SCicuIOqGjvi<G*Nb1X?96rdSP*GWjSX!Ic7#PYIb&2bWdM;XH8a3FfB
+(pNjGkKcTRIfM^|i0IYD7$NpWLKLUKwtWMoBXW=b?<N?}%3OgU#tSZg<MH)?uOUqnq#Y+^QgMrlY?MrU7bR5dU`a#m4HP%uGAQE_
+uiP*iwCQbIOFbW3qLS}-
+zMQ8aZ{V|O$~a#KTjSW`B7VQyqoH)SnLRBBpbLrHjebya9_Q#fTeZEaC=S8;4JF;HtcOHp4oN;5}LXl6=GPk2#ZX*O?PbX9jsWo|
+HLN>^?<Oh;CBZ&^-XHg{-eSWRh2Yi~tNZeMpdab{CDZ#iaZQAuf1dPZ_)V?#G>WoJ$|c2qP%LSZ&-
+LO4lfayC(Dd2voqbYoRUV`Ob?csFr*OG0yDH8MF@NJmObdUS4QZZTGMYIJ2|IALpUOIc@DY<PBhWJ_gVa56+Tax*z(Z)$BadN4*s
+W-VA$FgQ0YR#rH2XjFMgQE*djNI5VqWi?HCVQ))ILQQXJc4I<TbZKyQbwX)&PfsmnL2Ef-L3Kw*S4K8@Q#4_7W@L3aK{-
+t^dRH__XH`%}P;qN^Y<6Z^Of@Y?HE%dUV{kW6L`+juZ*69EWLim7X<}bAba7NiWjRnyGB7nrb~krebva2jWnpq+H%fX@Mng<kK{P
+Z*ba8iQQe<>DZEkBxQgT-
+?NkMRIbWJyPQF&rSH)ug+Hd0Mub1_;pcw}`|RclN!I5bB_K}}j|XhK$6UrI4yRx(6xS9EPvc}!6>S~XXCM>#=QZ)7)LQ*ba*UvF?
+XOHnyYYD8gqG+Aw7c`<raGcq`2Zdg)OF=1p%czHN$HgqvYY<E*=NJ&O^LV7VpdShBOWKuIjHfus+S2S!eY(i=>aV>RFQ&?_9ICw2
+<Q*=l~Uq^XuT0%=kGdXoaO=3t#P*qtqOEy<_Ia+jcK`};pF-
+&$hQD1CMV_|l6a7S%pd2T~>IeKwTSx!k>Yh+JxUwA}Mb75secuYqvElX@#YGr9;F*Gz`S!7yobW?3LLqc$PS!{G+cxG8>Pj^LCLv
+2t+WN1%tba_)uaB65zGB<c+Q8;QtZfH+YGj2;xbVXxrUq(o1R&Qi;Yj8zLHET;~Q8{TfX=6)YcyKgON^nv|Ml(${T47j4Uolj4a7
+<-tb52fCcw$g>Xf;J>H)D8MY%ptRad9nDNOebZb}?y6c~WdbW?DH%VtGh)GDvJ!VL@hEQf^sHX>VUmPH0DNOhj2UR&O$QVQp-
+2b60RoG;m==d1pg)ZB}q?T0>DSbaGE>NG)PgS7AzKSxZrDF>X|4QbaXDPIYH`I72Z*RyZ{=GgV1iZ#8&PZ!I`EY&J(`QFBRiPg8h
+qW-vELSX5|ES6M|iFm`Q7OJYYjc}z(%L`!cnFj!J~S~Yf4RBm)bZewj~QbbaAPfu7&I5c=uI5=WtFmg;sb2LpzM^bWPNn}|?R7Em
+Sb!&D<MrcD-Oig!mL~}()cra)+LQh|2Pc}zaEq8E6N;FSJLM=l^Mp9O8L{K(nEpc^HMsRL0Q%qk~P;pN(cu7)DY;kf+Ei*M_Xh}6
+{WnngHMs8PmbuDOfM0ZVVLNZHFG;d!rX-
+`6JT6bAQR76ryZcjl%NltHYVR=wTa&b<0a7ryqZ%t1!Pi8@OP;PHeb}&hKI8rihPkBsqUs+dbGG8}hWo&wBYdA=FZB=JAOJQg=G&
+FNoOms6xaC1aecx_p4HA-nTGi`BAH84n5a(7rYSWa+ZHD^LtQ&3Q5P)Aozc3ELaG;nTMP%S}PWHw|{RZCb>R5&e7b#Y2)P;O3lV_
+I@UEofF`Xl6NjH&io2Q*BF0S9xneO>1&kM@wj9YfVgYLoH@sQ87_tWO!zDOKo^cT5M`qRB~xHFjsGRQ&3@UGjUH?Ic#4>Omu8#Ej
+2`RL|SKGUt~~Oa%5veMo3jiR#{(XMp$xld2wkmUoAFEL3es>OH6oXaWGn9VRmX~Z!}OuYg2GAXmU$bVqbVjXhBkQaBy}rL3UAgW@
+j=_I59XgHA7TNIdoBMV>LN%b5&|`Sb0fgNMd+saCKNUMKV`LV>ohFYim+fZcs>ROk;6UF;Qn}YBNu5VRCY4GH^;*FjYlXFkxADba
+ZNRcx6#GVM$p=LT^iELQ+n1FmP>dRc>%NNp&|=G+Jb6Ol){9Uv@NeWpXiLPen^&XLL_FZ(~DbS~y}+Vp2~;XJ$ukPBcPQUu055Oi
+o`yVo_yoaz{{3NK`d#ZA@}bOGI`pFllvfdU9%CT1HqfGEZ7eZgF{NO+q$gI9E-
+2Pk2ReVKqfzZc9ygWo~$Ib6QJSWqD0OMnqU=M>%+MMQ3kFYHed-GHxwwZ+CiSP)~9#Om;1KZZ~vQPi`_TSyV=7PGfgTPiSm&Y-
+d7oL}^K8I88QiFjQ`BFmzLDH!xXoQgBOaH%3TGc}jXrWl?%mM0jT~Wk+=}cv5#%V^T4AbWLY=OHpQJGBQ|pP+C}QGBZR>GigpaNN
+-CsXj4O0XJ%JPN-
+<bTVoGv3MPpi4Ur~2(Xl+DtSV?40X*F6#QEho^PEA%ZaC%ocd2V<%c}a6&GGtG0VL3E)S#@$@a#u@1IAl?2PijqTVr^A#Q(|~6VR
+va#EmAm4L2i08F?DxKVncUpb8S*^No`+ZNm*5TS64P`Ofp6_a7lV*a%e_lL~40NZE8(9GA%S=Wi3*8csVyUQhIi2cydKyH7!L-
+Pf~1IOg1$$Lv407IdoP=N@_QEY;Q?5NMdwuXlGbscXDQAVsI^TEk#o_OGbB3QD1RaWLH=-
+OG{yAF=b9UQdM|NY*sB*Y;ZzsbVgHgN^wOuNmg%pP;+KtL_|R`XKYhtH#c!dW;0btGIeTWH#tv4P*zVdZFo{jXhB7Ad22^4V@yU@
+X;Vc)Nn=z=S4V0{Xizj`c~f&lSW`@FOjUMna%pd6YG+waGFD<sMle=EGdMV8R%tCQR%&WxVpKR&N^DkGYDZ;ubX9k3F)&hWS65<s
+H%NC&b~!CKZE$8^V_!l<F=|&;Xf{Yebz)^kFj#aqa71}SQDHT8Nq1LPRBTFDRXJ`gczSj@c5*mZOHVj6T32RPG*d`ybyH6`RYi7K
+HAPlvcxQ7_G(<&oN={Buaaw6@SwvMucsOr&a${pMM>A4sbT&&&c299xLrZULSYLQ*c{o^ONH8=)Noij)LwZYEV{u|PWivueaW!#w
+N>*1wZZ>IcPi9D8RZ(MVWM_IeS7>ckGc;IcQA~DIa#AgBXnAjVF-A9JWp_q&cvNY4bx?XUXJvMAc}7-LGiYg2L2-
+6OMmRWYPHs|POiOugb67A=HDx$7S!8TaEpkz2PiRO-dNNo-
+V`fx&d0KNcdS6dZM{jI$VskJ`F*8F^VR&y!Sx0I$Ic`ubP*_AUG;Tssc34<!HD70SNLq1hOIK7-
+dT%vxLPAh6bYEI>aWigqRd{uHSu;jSRC6?QIBRlOXHRlRS9w-
+qMma%2O>lKGa$!YrXmB)XLqtkzV>5YlLs?W>Ls3vwc1AKdZCG}3SYl{HY*R=%c{w*lMK@t$G&weROjB$@G<jq;MN(&NS8`2ZVl_l
+ZPB&6ecuz+{Sa3{bEl4wHWmi`;V`xfaRWdhYR8~e*V>CiaUu7^=UspnGPGM$IbY?A7V@GmhH$+-
+$Ry1~SZ+cZrFlTdEP)#*uK~{NbM{hZLdP7+>Gi5eybX93^IYCxrbu)NzQ(;tVcSSZ)SYbhJOi4yfIYUx3GjL~RR9HDfLO4+|Z%J@
+yaWh|5Wmiu%XiYFgb#i!hUus`SH#b8=H&t(AF)>9~Eks9RWmZRIL0N8VIa6t3G)gT|VM$STRB3T#UwSe}PcT?mLq#`acWY-
+kQDJjPFhg@<a7<A}Y<gria%pBaR$_5bOi^D#V@YN*OK5CZMs-VRR!nX*Nj6$`HbhW0V`xb<GIdr&bXr76FiuxiK`~G=X>@HxMR9L
+RGEYn~Z%9N@R7Wy%PjO3UMo=wmL}5)&ZD~bBK|yA9MQL?UOmksOY%*?3SXpRBO?5|1Uv5|}H*-
+}<L~?LLX>w_4R%UTgR7`efGICl%Np&(#Np(eGSZ`2QRAo*#W<_soQ+7~uPDV6$QAt`+K~XhFQhF^iQ&3E4ZDKM{WNB$cQcra;LTX
+_(Ls)rdH)K#PHFq>lWHn1zUrsSYVKPWIQ8H3=b~aiucrs5!WlDBYR6%kuGIBI#WnVO5LwQ<iXHR%Xb!aqfXJl14YI<RCFhe&jGG}
+j0crAK#OfhG6S!r}_QD1RpUut4=NJ2$)R!vk|N^3+`Wo}YLb8|~~MRiVbb6-nSXDvoVOkz|rOICSVPe)@xX;MmfG&M+YW;td-
+W=dpYF?vEmIB!=ia#>euPcvFKa7cAaI5A~4I9YN_L|8B~b#+%Xc{VayYC>2rUqfqIWp6c7Lohc>cUVz3Q%`V8IWj?5d1GQ!YBNDO
+Voh{0MszrCEmSd0M|em`NO5mURcTE&axF?WcS1sIRYgK`N-cUvYj06cc`-
+F)P<3!?Ohr*qNJcSaT55JeUt?HAMl&*VX=^rWZBa>XS#MZoLr-
+)|LTOV=NMlk$Xi{r$QF3TRX;OM_OGj5?aYjowdT&*8T5xDfZfJEkbVE&ebaF6FMl^U@Ryb2aR8=)iZevzTMsrkDFk>)dM`>7VHZ@
+5`K`~22Qfy0BQFBg4adJ~PYcO+iGfHh}IB7^xHd9z>V`NHVR7Ou_XL(dlN>poYVNfziQA~JZS!_yqSaD)jaA#pLcY0W1Z$@K9QZP
+qHRChN`V`OkPdSXg8Z*Wj`LSs;BRzYY|c4bX1Z(?IDL2EQwT2F3RUvEKcFiS{8W@vFZOk`DOZg((Ab1-
+C3HcoaqO*BzqFnDe;d39r2c4|s6Ni#4xT4Fg+GH6LSGE`AlIAt<3Pj5m=G*v=qMrU7DL2hGndNN^cQEp3iSyEGZHZyTZF*kK_XIW
+V}GGR4IHCa<yK{aJaP+?6%P&0N`X;U>;G-zx|Lo!M+L^4QXH)BLcN_s{xZBlbHW@T1-RxnRVF;Q=ENndC-bZ=opMr~GkMPq0(NNZ
+SFbwgBcZgxpxK`=K_X=7+PQ*13XOl3GqFi$mCOHD&?N;Wh%HgZ%~F=b6kH(4}xP&s&LFlu#iL^n)XbVD$0LOD59GGRn-FgRjmP;Y
+ZbIA~vROmA~Zc5qf|VNGszICFJvZ)s{+W_M|9dSh5wS!^{@WGysxWnofqb!{_OMOAKXWm#rlS93N}Wl?uuGB!k7YfV&cM`BNHP;F
+Q<YB_mWa5GtPZe~_DIde`pWpi_4Hb_H3P;^RRaYT7qctvVXL~BP^WjRe@L{V}#IWu8GZFNs=K~Xqkc{Ej7aAa9oRYNdBcWiP_Uv+
+a$NpEavVMlXmM^0^3SVClaV|i_JHEmLOWLYgwQCLV%IYw?Vc4ucoY*R&Kcw={HczAj^P-
+QiGMon{iZg6N{Z&OcYb8|6bY&cYRIC)KWY-?>ecW`=5ZDvtYSb0-qZ!$4(Gh$>}Z*Me8c6T^SYHM{zWKL{ZaA!C-N_S^^W-
+@eNI5}x@Hf&LGLt$BWQB^QQZ9+zGVs}(ha5YOoPed(BVl-
+1zZbV;HI7oGOQ8Z3;F;_B6c{ONpdUQibZe?_9cQ<rGXlrPAW>i{pR%}dXa5ryqcV=oab#6j=Q&D*>R!?#@MNnsSR$pdUdUQ-
+;LTgr0bZ9s+R8ek1O=~e)RBUxvWq4#`T3SzGZ*MYcVpcVDM|Nc`LrijaWJGmAWm7gsZ*NCJZ*EdVRCq8jZ*_4@MQL<0VsK_+Mp9K
+oSa5e%Lqb_HcQ|f2X>)95X>CbQaARsRFm`7}UsOmma%DJJW?E}UQF1ajY+_PIGBjpnV{2M#az!~uO=WmVdPQ(UNJ=(Sc1dV)R#ab
+VRWxcyQfz2xPe@WoSvFKuR(fknYC~&gLRM2pOG!yBcXduPbWwFQNpDkcax`>TPC{^1a(Xl|Q)DuFH+5l1F=8?`Ls>9ZF-kH;bT?C
+Wb8tjeHET{mIBsxLH)(WEMqhMmOjA*CWq4>(c`Z~hVQ*t*dRR$ILr8jIZZKyvRxLMIa8hP8OIJj2Vna+!YDGy>cXLd3PiAdnXGU2
+^I7v4(a&Ti|IdV~KLN+-
+~Wn*=7N;f$$ZBR;RdRAFgLw8qaMQ?U;FfdP5R&rTzaZ+$lZbf8yG)i_?MrLeqS$ax0Y*klALUdGDS!G92VslJ#OHM~@M>J_uH%V$
+jMt52`FilcPLvLbDEi!UdG;C>7Lt#!qV`f-
+RSyX0HOEyPTMqgBObyrbkL`8aTZ)9mgXHHd7N@Q_PabZVCW^Pe3H!)6OZ#i{&QfX~&MNf7zVp45$L1j2=R5EijSWi}0XgOv|GIU3
+BQZh$jPDWL6OH)BlPi}BSYj1Q%OG$KDWph_BT2WYJSTbX1F>YFNP;hiXUutSXFi|*8O))}BYglJkLRmpaW@d3rQ8s98WJp>=LvuN
+Ba!`6mVL4<tMrln_UvzYObz(U|T3Io4HAQw$SZY&JOgBk3H8W#aF*A5AY(zt9Rb*^*ac6N+SaW(fLQFU<VR>UtFm_l@L{n^1H#jg
+(S~X=$Gfyovc5QJsc5^T`GHx(tYco}6O)W`DY-
+x66a&ALeIWSr>VMbDEb8=I0Om%l@dRJ32G&ERoR(Nu0QC3VeMKV@pY*%u1M|EjJSS?m;aCKoaV{A-
+BdQe|XST}QLZ&qS9c}{URNqIt3T4#4sb5>(YQ86-cZ*FIEY&0@aL{DEsMMP|0axGSKF-A>lL~}+#P-
+azCH%(JZUo<mTGdD3+W;0MSWpZ{^R8C20RBBpERc(4UY+`O$Fhy`yO)+pSZ)7obG+9<|WkqsiG&wm@Fg0;lP*q|?WqB=kayV8kRZ
+nGjVOV)EGEZ@LQEf(2Z!%UeSw%K*cS>qGNMmDcXi#o9XLd<vOm$I2SaUZ?L_t<DZ$>yxIXQA_YHCDBb8m2GLPd9DGfP)tVR=quQA
+sUmNlZ9RVR34BWjS9*XLU9;GF4__d0|mkcxqZlFi2TTO*d{ia&AU#MoUaBYH)LBbZ0d*OII;UG)Q4ZL{4IELS}JcH%m@*He*w7R&
+RA`Zf<vNQ*}9GWl}RuGi+x#aY9;kZB}kJIBQ{XVsu(pdS!D#Iay6sWMxe@M^J1+Pfl=gICo_;GE+-
+Ya#bx^X)tAKLug_$bZB%zGEQVnVP$1QZC`SDR4_JHa6)-
+WGDb&aEn`VZFi~bUZ)8O@K~6VpcxqTrYE)xQOITlIH&jAqNHkYZc~f(8ZDe>;Fk@tHVn<eDP*!znOiFBQRYpd5S4l-
+na7=M$Q&3q(c1~q^Q&~)UQe`kfYB*$aS#f7aPgQ4AGdXZ-K`l*Jd38`|P+DYjZ$w&8Qc^}`OnEJ6V_#$~Y)mkBOJ-
++yOJ8bodS^~pd1GlZQFTc$bYp65G)Gf-
+c6UTaFl1OUNH$t+dQ>+uZfa9ucTRa{F+@^$T251UYg%VTHBU)FMQk!iF?eoBO=)^fVNy$BZ*F67WmYjxPHi+WHeoheZeK?=QEzK8
+VL>o9L1=4hW@$@TP&X|wQZr|9Z&Y7vL|9Z$ZFWLvHDyj=ZB|t<XjyqMR98nxZbx!SLPkh7S2S}qX-
+Z{EN@HtSMQ$xkHZ?FyaCTy6WJFI%Y-(*<PERdzFi1#3MoB|Va6(!&OnOc^b7yffZ%}nwX?Sr-F-uHec`;T>Ut&U3dSP%vPH9d<aa
+TuBZBR2wLNj+&MpbxJXLV^}HE}pXGgfkXb7*sGFhossMrmqHc~v)0Hd$;oY)?5$R&i2qaacz(OHpfYaZO1_c3((WQf_okYH2btcv
+fsvYh*NNc1>D!L{4Q>OlLV}H+EH5NmXA{G<hv%X+>o+GjdExOlD?Rae8@oSWj<cXiIH$bTwpGcT7ubMrbfCYjSgSWqM6hS4vbwY*
+|x7RY7b}K}=0kcvf;wICD>LRdsA<dN4$BYEf5mPeWCCQ%_TESb0fjN^EIHc|}bzIY~lybul++OjR&bMpSWUH+f$<M`?I9L^DlwR8
+m8CSvXZ#LQ*w2XF_ytV{URsXnJ`vW^PDCcX~o=STizYMou<QEpuizWlc<TG;>*QGgoG4Ek$x|S4>)XYj<dBR&{1LNlR2nYc_E(M0
+0IHc}X-*dPX^IR#{F^HbO^qab`4PNO@vzFi=ZMPe^BBW>z(AQ)p#OT32ULRXIsGWL0KpF-9>(S1@x<aWzp(N_j0dG-
+_{7c|%2dS#w`Sa8o!+YC=tIX)#nca9T!1T5xh@V|Z&+WlMT?RcA<2ZfQe#cWFghY+_?*GBZ$jNjOn+WH?%4b}(3LL3(*hRxmMEQ&
+doIOHOufGfP5La$!bhbVo#ORCjPhR%voKVOm01YF1)Td3Iw^Lo#end3k16aCBHyX<}tmZEkc{S!+*JIBaWkS58P;LTEKMbx&w?b2
+(XPXlYMLVN`f!Yg9#eVR|)AW<q#cMt3-
+IXDww>S7Am@L3c1VF+oi=M{!h3Gg@ylF={hbLNqsJF*tBhRx~YUa$ihSG)r)8VN*9bWNCS3bT%?kYD#2!T23-VXDv)ZGB-
+FyGgVe;Pj_ZbcrZgaI5=xIb5%HXd16v-a#VC_Utv;oZE|HvHfL*gcV~1$Lu5HjVRvv-MQ?X_PGU`8W<oJyElhJkUraDYYEW29R5U
+?YGgV)6VL5AhQba9Ja86TXFi>@RN^)pgWpr&%Yh_|;cWP`zQ8GhkV`FhvGjvf?M>IieYD#r#LUU+0b2E7}S5G-
+iRYhV%FlSLuQg&o<YczRIF>`5Yc6oO#Y<F2oV_!yjO>s_DFfw>gHZ5jDXjoNmL{ds?Ycw=VLw9+1Ni|DvQARXIS2R>jb7p5xZe?0
+UIc<7RcWpOoaavh)Ms8$vbxKrHFjZ1{S4(C}UuZQjH#c`sV^(K!bx3wvZe=hna4ljrZ+cfrI8aMzYj-zOL2Ox4FiJ*DHZd_wOEF?
+`M@MRMc4<U<Q80IKWoT(sLQXg_VRdpySW0noRA)1HW-W48OiF2ISu#&&QgT&pR7h$uZ&7A;LP$APVnI@MR&sbxZeL<DP-RG1OH5=
+?Z*MU&XGc^vOfX7OEjUXwHA+f!QBqkqb2U*%SZzUeOE6_vWqL4Hab$5yRboU{cuI6FN@g`=UujZORWeU9QgmW;IBhviGD$~NY;;X
+aV?%9vQ87wnZf;C=H*82mM{9a$EpKvJPGn|fIC)1cUtd;mZfbOQcy3ieaYjlqdR9$HEmK!8HAXQrP<S(TO;uKGN?LD6RBS_WOj$u
+Pa7r^`XgFGOUpZz<Rb*^9X*YOeacEX%Sa(oKO+;8sMNU_2YIJ&9bxT5Nd1q31Y&mvUP+@LbNkv~;Vs2__VpDZcPf>0*G&plLW;HP
+|X;5usG;b|>WO^_#O=oLqGGS9gW=m>GbxKZkNHa`kHAYWsXLmJUbS+s$aZX5TIAb(rY;j9yPgr(CFlBghNlR!+T31L)bzw(uY<fa
+SS!QxtGFmw`H&s+^PH#3ibxV0vHcV=7Z&q1FN>y1gXH#fLK{-
+Nfd3HoaM@MUPIbnB6Zf!7mQf5JELS|HMayE5mcx6szZbMLRZ+c2lM0HebN@#gZH*-frNMbZ|WHot1GDAsGNJVf|Hd-
+w?WOg_$R!A*qIBH8{WG!-
+HZ*FokZdYY9Zc{fiMo?);V`*VDW=%IYSyXUOM`JflX)`T2Qb{p+VpMiZZZT_6Y;QzXSx!$&H%Ve>WlCvKF-L4@c5gT}V`4HbX-
+r3CHgiR1XGBL)T2WMKHg|eWZdr0+d1ZBBcx*yScXVe@dP!(+QAjp3OHN5kc2RO+WMo89VR3L&PH|66QBPztPj+EPVpK$UVpv3SX
+--H;cxh-zY+6ioUsEkDNl$NeaZ_tpLRwZzH%4S@cVt9VEi!UuP(ndpV>Dq@H!*HFc6UilEoVt?dUiEVSXfvzQEV-
+7aWZmtGh#|{WM@%iF;{hAb4p=oHcd)IW@2wOYg1T5Z#h>nHBWbPLT__;Z*n$4Z%RXDLw9p$T2nAIMQSZFSyn=0YG-
+v*cTqAzRby^RQ$%iANOn?DIY)CuNq2ZrNnb-@G&Om7I72oxZE{dKLSJV|Q)oqNOlfmRcTh`oa$h-bOjJ&KX;?N)IZS9(IYC-dPGL
+h#aB@^ZV^~RbWK~W^IdV~JGf8h!Swu@|b7WRUa(F~nPf<``T5Wo1V{tW9cvNe2Xjyn|IdyMFV`NNuN<~j*T6aNuXir3QLvD3nIcZ
+f{a(FRfSVuHYEoW9_cxx?DQfyynOm$RlNNajeQD$Z{R5vYfL{V)|R7q=dNN{OOd1XjpR&{tzI6_)cb4E2*T6$AqO)yb1VoGLBST|
+HtPBBqgbYezKXIeK|L}*2JH8n6dPdQCzQAtHbS!_d7N@8+qHBl{gb~$=CaZ+$}c}7S`Ze>b1Icr8SUpHfPLu7AuLPauASuk)mMQd
+YpMK?8dc4AX)VRLO`Ff~|6cVjtvP*`tPZE-VIM>AGuI5Kp1OIKAncyMZBGg)hHZ(mSxae6Z_P<l~!LQpYzVtR5{R5xv3QD;b5Nm?
+~%a!W&aI8Ay(MOH0ASWs#~YEMUXFgaI8OJ^-
+(W>Z5<Utw57Wl~~#NMw0KF<5LebTC>uL2g4vL}_w3L1<P)IWaj#PeMphVP!{eb#qEoWolt<V{dC#bXG$&MPgKNHd;e#IWcNvIATF
+hYDPg*Q80QpG*4t@T4H81EiH6RY-BArRWNpOT5D!kY)?)~HCb|ccQ`d`V>mKKQ+i@HOL=%^Wm;o&NiaAwNOpKpbZulsO;cewW<yJ
+Ha&&Z8H8fUZF)(jWWoK_qaBgfZIWkH{S5JCaOmRg`b8k6qW^+n-
+SVvlLZg*5+XEkF|ZbeH;RakdlWpj0FMq@}vW@;@_Zc9yKNpVC;Fi34VK}Iq#Y<V_fWI=CKa9UbJModO$M?*I-
+V_G#?QZiV2F<LThUvWopaau}gI88K7WH)ViW@18eW?x2BL^y0oWNURdN-
+|<bX*Fa`ZfP=KQf^g6Ml*L~dNyfccVRhtSTId*OD#rrWo$5Xa$-
+kAS$I%JK~^<XLQO$+byqQ8WOGL_Sxs0sdU04$V@qFBNMcbfEqO6@QY~asOG0L2cWGowRBlIba%)*cOGY(eIdnl}X;pY<LS{`vZBZ
+?7X?8I~MsHtjdS!N1WimH5c}_GnIB0KXb!#wFY-m(UWJ7sjc2{IXd0K5@FnLH%W@>k4GFdn=acoRuRYOWxMl?ceYe-snMo?=@YIH
+a^HCB2zbzx&#K~`;4VQ5%XXH8Quc~3)MI7M?cXJ~bJc4|#+QFAq8XmD?7M{8eCcUEpNS4eV8NP0|EQ&MYeYhO=LcVSRWV@y$XF=S
+X_GHq3Ac4;s{VNf(rP;YfeQcq+wN=rp}LU&0qQZhwlVKz!%G*&HZEp>5fO*k-
+ZUvN)3W_L?SPGUHCMQlb$ZA?&7QFvEcM^0I3WHf1YcUfsRVt6%EOh!v?ElD*&NNrSURxL?bLvB=0UoBO3Ge~kcUw2P7NNrX@P;qH
+3WN=1OL^n$@b4__eRe3TpN?CU|N<maqP)2fRcT6%vb4E}@P;oOcSYu6VSW9p=bxBxkL~~bGGe}D{Lp5P&SY=~qK}JMFK~OPqVs}k
+;VOBL|cQ7|XWNB1ZWj0t*W^P$%crsaJQD!xES$1koXn991H+ENeaCbR3Wod1CLpf(QYFAcKO-pWZZeKJ?c6CccPF6={SXEzdVqsM
+^Mp9E&XH!Z-
+ZA@28Hg|9_LUwgEZ);gpIYUfFNkv~#V{UC(Q(0z9NpnVaOHeXqbT?5)L@_~6X*fh!EpsqIW^h_eZe?X@a!`0vLS|Y;PH#7Bbuepi
+LvC<bRcCK(a8fyHGh;JBF-~}PUv5-RcW+TaV{t}Nb7V|-Y-2`jP)0^KIAb$1WJ_0AL~?Fwd16**H&I1dPi|~(Sx-
+f3a!++(RV_J3EmCfIPF6-*V@Y&yXKh48PH8!4bz?JhVnsw}Ge=W3P*!F+VP;8cZ%AlOZ)R6&R7N*cP-#eFM?p(OXHR-sad&hwOmj
+qXaB5O`WjSj_Lq}FNG&Wd8IY?+wZ)j^)LTqJub8=`_aAP-
+7abIObZ#g%5RcducFjR15XGb?=N^f~lNkm~rZ8d3hRYOxqayUU{Yb`fHFjQDZL|;KiRckjyT6beOF=u3XRa$RaH#J{bIc-WaXLm<
+aX>dY%IXF;xMoDE>Ohi*sa7|f6X)!@~VL?GnXf%07bTegFLNs?mOJXu?Uo}xnRYX-
+`aXD2nL{3InZ%tQkbzf^mZggo;bZSCza$i_WV^mR5cx7)vbyrqaN=`LMX+lSLMPpx7cQIs3R5@W`VM23AYjIaLS!Ps2Rdi}CSW;m
+`LT*QBWHm^2a7Z_9G*(bEWp+YBcW-r1RY-
+VqG)rVsVL@<LQ8PhgY)myXWj1kVcyVuWS7t>sS6E|6Vq<4#X<0C4OkzZOQ+HNcX-P3fbYnSkN>DdTO>S**Lrg<4SvhD-Yeh^(GiG
+p6S#n=#YD0HeLo`WaWl3#Db9XsWO=Ce~b7fL?c1>3}OG_<qQFlvgN_9bHc|k!jLU>wNRB$zTad%B+L}X8FOGiRTT4FO%LpDlPGec
+otVn<9-YfUvvR4rprN_TBlcy@DbdQ>u3R6|#Cd1g#;HbYH8cs5N>T25a|ZAvyZZ+dWJG%-$dVp2p@R!}%bGc-
+#=GHY3NMo&XBUw1TeT1PN+Zf{XIHET&Wa5*(hV|99UOHEf!Nm6n!PHHk|Zc<Eoa!pooQ%_+*PIg~-
+ZhBN_Lt;j2S4d)CcSCD<ZDwS6Sy4?%dS)_CWphU}c2sqDZ8t_^b#*vFQfqc{Lt;r;Ff?yUc~et*L334jSadBnGGbO`FhO~0RcLv5
+PGmP!N=0NjK`m8jK~qtAHcw7=bV5#JOJr3rN;g6^H!VkSG;w!HVrFGkQ*U-
+rIaX$5Luf%%GjT9QZ*ymCc{o`#P<L)eV|GMnLvLS8b5eLmF==f$bxv40cUEUldR1gNK{H=kL}*k+dQNmnOKmMUNI6A#RBKW=L27q
+$cSdD!RcA9yc}q!UbZ$*yM{!7LUu|u7Qe<y4Nn&J5Ohh?)a!X-
+kYIQI|VqarVW_L<yF*$8wPB(N)b5(X|cU4zbM^{8nGh=RSQ*ud0b9zEILv~|wSV3%5ZcH<8Ut=*vYDPtKG*dB1WJqXlc5r4eG+04
+nNib|;b3<oZUo<#pacfm{LRxTNbyjgnUr0(?LsM#JbW&7zcr<QjM^kMwS#nQgQ%6i|OK59IN<>IfSaDNOLQZo~X-
+83Hb8K!ncxOvkZ%k%dXizz7Y(i~LQ$clcH+e#APeV#sUu;oRYFJBEMR{RZc3C%fZa7wCQhGx*b9!-
+ad2v}$SyeGtYIJsYOG8&mR!MeuPEJR5b5&|%FfCeSX>NI6X=zkXa7A@+Nk~CwS$RTFUr=dwV|YtgdSW(uL1A@vRdHxBWNA5gXiRT
+ecv&-XQA|`xLu5x(Fmq~0RZ4h4aA{3sRa8!ALrE<ybXsm-
+XKhnzOGIa7X=!$8Zgp-^V@g&xYc^R}S!zWwZbnyHd2UESYHw^=R84GkM^<%8VrgbpR5wabEmvuIMr=q{LQ-
+pbNO3|(IWa<4c2P=Jcu-$9LN-WiMNC9vV>VPVK`l~EYjtj4d0}dGV_`>4ba7=^P<3B2T6tD$Lv2Y)RYNyOGF3QiMol+wcR^WlMnZ
+aWWkXGLcuQ(-W<xDzRCr5iYGG?-
+N?$l~cwbF5Vl!)WP&7_PRaS6wQbKQLQ#p24a71f!F*Px9WN>*jHd0MUc{wmRL|0g6ST|N$RxoR3W-
+~E2W@Kt;I7v`9W>_{;MOS5Wb4D_AS4&n*Wl=U#Z*FEaOk`>}N>)@bGB9yiYHoB;Yf)!bdPYi7QZqMYSy?qyR7OffWm!~fLu^uPZe
+((3PE0L&P(m$IQBPQDNNh+-
+OKo#8L}zqKK~Oh1L}hVEctK4#LNQK9Q7v{)X>T=OX;X7^M`BAhPc>IGOmSaPbxCS)LReyMG%#3rZ!&6VQ)x3)V@*s_aza5?a!5j1
+XG2eSbZ=*DWmH*4Wmj!#cTq?!d3i)eXjDgRd1-8GV=`DbIayI=OKe7ZG&pKAR9QhdL_t$lLN-
+}gQc*c+Lu5)~RYhfKNn>qEYE(^aOHf93bxmk=HA6{Bc4c!;ZDc}BNJmOgQ*KjcZFgofZg+G_N=;aGb~IsjQ8`aTFib);czShJa#M
+3sM?yzvRdY}?P-
+0O~NK9xkG+I(&PgpQ>O<7G$R8>r5V^%_ES7~}<F+(_dFmPIPMMgJRQfz8Rc}HSnQbcz{WoLF&X*On8byHSnVRbk;I5bOmbZ;?pPc
+Sx0W@2$?bvbW#N=QvpK{QQCc5^miMM6|?OHy!YWOH^=WH4lRLr_t2MR8eoK~rc#OLlTtEm2Z$bZmHHM|XHIQ+i@iRZDYvbV+S=Y<
+gi-Uv@E7FiK`}R9Q%KO-
+V*;YformXfaVYZ$^1HL`836H)%IcSZ_i&OF>XYZZs`cLQOYkQgTvpQAa^(Z*(#?PkB`_R$^&#YH>7CYIjgjZAU{_IZ$Osc3LrVV@
+qdEUrcXlRY`SaL}hYkN-
+%a}cUoUkH)AqNT5@noQ#e9aZcb}eRzW#Kb#YNSV`h0*cS|^RV?kALN_tXbUvqI)csNNnNODJMZftoib5B%RK}dLMZ)P$rSuJsCd0
+~22XGnTvL0Lsca7JH3OiVCtXf#A*Yk4;~RWNWZW>IWOax_?LXhCghb5><gSZruwbZ>WLRY*!hGelojOmS38Pf}wwGFnD*M|enBIc
+QUMLPlRsGgM(sUwSb|S6N3wZg*>GbwxONUu!Z_Yid_RcvVPNWNb@VWOZg{ZD(?NYEM-*F-
+<K`HZW&)aye{SGh<?NZ$epiGDkOTPI+%jYilq>O*vUacyVuaa71`>Uu<JBL^ek;by#RNPIqK?Mr~R{UuZ>BOj1rWHcMwsOlMR$Lv
+2ZFH*jQbYHVS6aAtKgHe+^EQg3iGX>BlCV>vWKHEA(scSuoXF=%siIeK|YVK_HYRar1OLt#>LLQ!E<EmlZ!Z*@mxP%v&+VOmXDbx
+Jj4aWz$FOfYv@WmjusO?g*JWNlAGGc#60Vsmq1MQB(uX=P4LOEyM#I5lWVSVB-
+{Ff?swVMt<2ZcR*NO=xCmZb~*^SwnbEL2hI;OmlH>EjV9iQch+^FlS?VPhVqNHdJI)V@+61H$hi2Uvh0&Ls@M}LUdJdYC=~_I7f6
+xEiEl)Mp$2WUvhI!ct>bMHgZ{ZZ);OuY(h0!M0sdYF=%2zPgrF!Q*BylWioR)Phw<7MPqqXT0wU=Wp+1Ya8@m4R!%TeHfME1OiOH
+WEjBV_cTQ+xLSki1NjXkOLRC&wc~)mQVnIVkHF0c6Gk9!wIATyuM^R;TGFVtRR!=i=QEX!^S2j&zG)6dCayd3-a%y2TGi-
+H9NLDpcM{{a)IB88;XI5B3O)*zlV@yp_Xf<<5Qd3n<b5uciMQ<}_NN7`aT3JUzXH`N}M08MXFi$l`IaXC-RCZxAbzxI6RBKEvOl4
+*;Qgcg0PB3IwO>$~WRzi11P)$QgSz|C~Xk<!fR&a7uFm^?4ZEbU6HZWpiLSJHQLs&U+N^w_Hcxg~kW;tPZK}tn(Y-
+n~?R&+RLYE)rpSu{&zF)&(qHcUuga6>^wYFa}@Q$l%bO-
+W5iP)lf4LQ+q5ZBj5vMOHC*by!MlG&o64b7VGoGh}#hNMct~Y%nb_HZ@Q=cs6i1Pf1!yGICf%H%VqgcQR^NOH?^EZ8m97S~pBiS9
+eQEM=)bYFjg=&XjpkUQg=u#buwc~ZAVR4Ek!bDL`_0MX>mDsG(~nWQb%xXMOHF)EpBgiL}E#9OJqq(L1auZSaUEnF+q4RY*A8ZWj
+I7|RC!`_SuIyLM{{CzH%(_{S$cIfOjc5QOEWn#a5ipXR8B)NOL}xTYgkoud0BHcPBm0&Elx#fXE#i4cs4agICEqzI7)IjaA;6gcy
+%~ZR825Oc|lrqO=CwzRZnL!F>YlybXjh9G*K~6O-wRLX=Y}6K}2>mF-Tf6O;0UPQ9*J<LU4L`XIW%VNn}(>Q#N5VUrKpUWI=XuOL
+%rPOEOYHctS&1G(l`+Z%Q#Ob2nH`L}oKeFm6#nUqLfVQ&}@*aC1&bGdVa}N-
+|k6bVV(3SaU~aWLQy7L`g9+H*zy^IcP{|W;RDuLS#8hQbky7XmfByct%=hW=b+?Q)_B$RZK*3Yc_5&PjhQ=cS166W@bWoS5-
+$>I7x0<cUVJ9d3rD~Em=5haAiv}L`q|0X;5cHRylM|I7DkwWq53MHcdHYHEm&bI8<0rGHhxzHCA71NqSOqYjjsNGEp%yN=;2vaZ)
+l&Q8I69Wnwm0c~NRmQchV-VK8n?c4tv*aavS$Zd6}YFmX9;Hd<IjM@=<zF*#FaWp7h6cWgy(Q*=;tR4{gHZ&OD@Q&V+pRAF>Da71
+NvZ(2`ORAEARNJ}wMMsZI|Pii)CW>j}cQaMItUs7pVcxXvEVRB4jQ8X=PMJ-cyWm8HsP;5<UVNo%0Xkj%)bZs$bYI=HecS~enYF0
+{EcX~`mMr(9tL`-
+sYL1AG+OJ`70HdaYjbXa69aA#s|T4i@kbvI*VQFL{BXhkx5Fmyy^YeHf*RdH@%Sus&UXhw8qF+x*uOHfEsVrW!1R&8x=X<;omPG&
+(#V^~LIVpT^~LT*i1RBd)aPB2$8azk@hL^4=rZ*oL;P*8GJPEB$%WmaoQY-
+>V!NJLLicR^=ydN?^tG<QpScv@67PeoW$Vm5PiV>3i;Xk%+ccVTugUukVlT5fM;dUs7nUt&vYQEXawSVwA8OksFzQ)pLVQdmnlc2
+!zSXH9iRb8}H?cvDSyXkTtrXLmG9b~t)-
+T0?4TZ!>FIHdbn7Q!`3dLTyD#Geb!<Z%Id0ZB1G*M`~tqQ8!RoIC@P<PEJN~cWyCIFmYL0Ojb2BN@g@)b6Hn!G%`UpLPKq0HAZ20
+QgBslaBMhDN-$V6Yj-tvM?q^}Z&Wu;NNsUcXK`|7YD+X|N>n&Fb5vn=b~#pZN=Q>NF;Q1#YeF+`G+9$+OgC^rF<Loic{xmCYixCK
+MrUhmb8<IUG<Q;JXgF<7YF|b}YgA2mZdOlEV{$i2X+mW*NOVg|NG&r)Z9+;gZdEWuL0U&PMOQFkc}PKdY;JBsPIX^OVo)|VG($;E
+PeN`*Zb&wEbu>aaG&fRFZ)#9)T2w7xM{GGqXnJ}}NqKNdPEa>(Pg;0OPIXdvNI_LuX>eg*X)s1jad0gyYg$J#OK~+wT5)tRPFZ+0
+Luh73ZD>$TG+#<=W@T$<K{YusGHpX_M>JD1K}>07QbRLDZeukyO>}rmZ$nQ|N@H_oIb}^}Vs|!BbxdMoVPQC8b8s|RYj#;VVq<4;
+OgVB|WKcp;S3^-
+>L1|TTVpu^~MtLwTHDh6ENm6fmWo2_Mb6PTPF+^W<W=k<_G&wO+X=h|(R!T)}XE!uiS1@NwEmKTsUoB;6O)+?7FjX{YQA%TUabZk
+UX--
+&9S8aK9bZ~hwWo0>3Lr_a=Gfp{AdQomIdNVLFOifg4K}|+SZ(?{>PIX33NHtSZM@d0BIZt#mOhj&EF+)yrI8aS!XH!CUL~~YjQc5
+jJH+f2FL2EHMRZ4YAO>22`YG!FlUsiB>FmY39IW%TjXlhG&XJ%$oZ*XI6HhDODM0I+1Urkp+ZFy#CMs8A6LvckpZ(3DxV`4BlSTl
+8IEqXV0M|ehVQaE>6YC&{vSxRw8Rzy`*a!ojAY<fXMQEXOBRYOa4RBAa)Wo<BNc40<NVs=w4XmM;zayD;fL}YR{NOx^8GcZqIQ)@
+Ulc6V}GGgLJ#I8JeGLpOC&bvHOsWimlRaAHPoH!@0JZbnIUSv4(pcQQ6{Lvu1=Nl|4)RZLA*cX4PzQ${pUdRa+yR(euyXHPRkMrU
+$Rc2q5KICn!>aA!_JSy^XjW@~0aOf^(eW=TU)cVB63LUB1ub52SyYI8S9M{asJEmmPRacFNhGGRw;P*yipQ%z<=UsGdMOg2Y!LS|
+`hOH5gAZ8%0%PDyZRPegSwOK@y+L{~yKVqbSfF*sjWMs#FVdT}vqP+3_{IA1q4b7*u;HgYg`ZfkE!Xlqq-OKVwlG*D_XWL07~Y&T
+?KX?jCcZ*(#=GEjFhM^iR<cwa?!ZB9jNSX4zyS8r=<PfJj5L1cDKYFa~bNG(xfQ)5w9Vl{4IQ*?GTR#;4IZCY++L^Nb_LNZlnYe!
+;YICf!cbWB-kc1A=*Z*Xx*L1Rx<dNXE7V^DW9PDN~3H8W;8G;=v^YI8YfP%&<8QCMnkcwa$ILs@Y&Gh=mTW;AC^W?61Ab7o6$dUr
+)>aA$KfL`p4fP-
+9_ac0_M2H#balMRhPoP;)nBWo1uQVo*VNXKFT0dR0VKOlekRR4rI#Y%O>*Y*2A=QZsi+S5HD=MpbuiO)WM{GD=l8PC_zHHaJ38Uq
+~=dI5u)^OG{B?ZEkgMLt}L|X<ANMXL@>Qc3)*ndU$FuGDc}uGeS^GZFxv~S9UaNb~biSYIikxZEH(3UrJ6gFj-
+A=Zf;paP&rU?PH$g9Q(8f3Yg$fEXEb?mL_=~hEoek|cQ!+4ST<QRQeSW_S8H!oW=wilcr9X8V^~OVOGsj6LRMvDby-bOZ$(2wMo4
+FKVR}kYSxs$EZ%Q^;bYDbML0C?7M`B7iMovz1Y<O}~Nij)Fa7ubuLvM3gZ7phNGizsbZc}Y?c0_YoNit<rQ8;!jT46<IaanIIM|E
+p!Lrr-}Z+2ujXKHXsP*`|#W@$8OOju!9OleayQAKn~Y*#{0H+C?2bT>s-
+Z#iaiL3wLYMR#U2N>5Q$XKY1TQB6;AUt~d0Mq)x^cw|U!ZbC#@Zeuk_RzX5{G;4T9ct~(iMt4O=R8D1LVsTJdX-
+`QvNo03=R5dMHc5-
+YrV`6q`OhH96L|1w_L0Cj>VNFqIZaG$GQ+7CdNN!YbOEflVM|f9gW_oI0SW#?8cxg9Dc|&A#c|<`&W;kb0Q*AR-
+RAf+NbYnMfVrzFdUpO!`I8kjmGDTHiO-OH8S9o%HMQD0iI7n1?a4|_UY)naLRA@C<YEy7kQc`AZa%WFza%VR%Fn4B8c63fqHE1(r
+LT5`%S!_%}c4tR+Pi!!Cc4K35Z9{5yS29y&a%5;ib6Qbkc5^UxT1_!{T2^LFQB+cKLw8RzW^h+)F=RtTa4lkUF*s&VPdPI)OnGcI
+O;2W2a&Jp5OKWp*b$3s8byhPlLS$1=W=}IQX?I6)VpLOKVohi=bT>y~PDgTiba6>$R5DdKZ!l0Wcy>5XcxhEoNK{f-Y<g-
+?Sx9nvQg2B&W;HE#S8r=qacy%;b7VDgZB%7;N>@o$NG)15Ye;H2GFMScb3sp9cuYrYICXh7c~@pIb~sR9Wo%PUWjRY}M0!L@W^rO
+tM0PbZMRHJTO*k-aW_46IG%!h0aavF^GB`6-LqTUwYh+_pRc16uOITA{SXDQAG*53@ctcfFNNQR*PC-jeS5`PJSz>K<X-
+G6QRa0(XLQH5yVnJtjL{&I9HAZDZH#TKwSus#TZB{urEpK*4Q*uFRQ)^{fF=a$WZ&zqVYHxE`W=v{FYIIp@aWhL&M_)sBb7w?oXG
+vshIdd{;Qd3DtIeAQLQFugOL~&n3Q)z5%a7uVIb3`#XP*z52I89<fUs_Z#b3-
+yydN*QHN>WHULvAu_Lp5qML{ex+YBX<bc28tqMM82lRx?#!YHBi5V{d0iPFQ14R#!(uNO?DPMsavEL3TxJV{A8PPdH0WO;tftacD
+MiRaHz%NOE#*Y+5Zvb6H4FQA#pYZf0S4b2&6IIeBeiFhXf_Z7pOsT4G8`FhxpqYgl(RV`yeAW@A!UX;W=qH&jY@P*YQKNiu3#bV+
+MYYE3ygb8bd&P;_utSx!w&cvdqlVnb1JRAOpja&vP}cyd;GZ*FFGWmrK&HAZGLNONjPMtWClLV9jbb2VvNR99(nRZ(|UVPQ&9SXO
+N_R!%c&YB4f+dN*}rSYt&tad>M`a5r*oRzyo!M?z><LuxH`S$1PZHCB2?byrklFh^o%Zc=1IG;w1wMoMxwK}2VBX+n5RVNhvOdM!
+9*O>|!}LTqU@X;W5KVMBB^NKiFaW<@PIXg7FvaYbxPa%wblV>fq0X+dXgYjS6EFjhu+bwzYvMMF74Hcn|-Z*^Hvc5pOHP-
+!w(b82@qMK@)4MOAcqS7$V2P-{hKVP9HRX>&nuM^H6&RzYfLL`p(xF>gh5Ic9TpPkKvhOiEaDZd7qdOHxB$Npfada#}%XdP-
++!c~CKCb1_#jL}q71OL0+cLwZ6{R&;ncZFfgbQ%*^6HCQb(R#9&?UvO?!W^->rLosc2I5T-
+)F+@2+Mp7*>HFryJaAQJmL`pa@c2QDFZdY?mRV`;oV=#JiM{q`ONoO^9L`+O-
+ZDDV6RYY1>PH!z=VpB<SYcOX_R%c^PNmN5gc}8bxUv^VedN@;RY+qwRaaBS|c2`1KVL4`Vc0)5^ZA~*$GC@yKGIdfpLoqE=a7ABw
+Y&BL$VKRAVL0V8zQfFjgMq_VcO<`DMX)StqX*V%=RBC5>W-
+@wpaaLq7L3eaobxAODI951IY)M~gZ%ATUGDmt$cP&~uSy69Ca!GYmOk`tUK~-UEV`?oldUa!ROmc8&K~-
+sIHdt74W^GDpK`?1Ib8b&UFl|t7NK7?uZh231F=bj-OLaMCb!<>eMr1K+L^C#PY%?@SG%YY|VPQdfX>o5)Z*FihWocD;cT8DEL02
+?Nc5^XtQ*BLOO<6W`c}rhoL`Qa5R(f+cLT5NlST-^@a85}<XlHRuGGRe9d1ppXHF0iHLv?3XM>R5UZctS@X=-nIa5#5JXH8-
+?Oi64^N_t^xOmu2_b#`ZTdSNtYa#%DoNJ@A$I7u;5Z%#{baCvZ0L3(CQXEJzdbWt@$a7J!TYHMd=HB>W3V@X&+VRw07R#s{^K}%y
+|T2ew-Zf8z#bVM+ER9J9ubTUCRQ%Yh)H)?ZDOJg}jZ)kZ`Zck5QZ8<|?M|U(|N<&b2R9abVVsJ7-
+VrX+MV`@=#cu;6TFlJhIM{jCoQ&KlmN_ul<GhatXOIdkWSzlFbP;P2ePgzAWK}}*~ZB8v_FjF%%W;AARFi>Y<Zf-I)O-
+EHjOHxBKVP8^bQCL@PZc#~VVq<GYUrRP_Ol?qAaA9U_PfS%YY&1e>Hb_b|a#=QQFlbtKHb-
+k$c}Zw6OEFnCX?8M9PdGw$F*R60IZ$O!M=ecRW?^x4aXD#aEiF<|Z8LRpd1Fj5a7s`|P%v&+V|H|OQ&?hhW<yIhbz)9)S2##EW_4
+vVLu)lwT6$SxHb-
+W9N>XD%P;O9UMS3x7XH0BOHECB;I8bSHT4*z8aWZ*yPj5MLN?}(wGgfpoLT_4QQ*32qS66IfGj(o4Xn0OaacV|oZ%0@;b7@RwG+J
+UeaAHn5d2?h|W>I5!Yfd#bb7VAROmJFwS}k>ESavd1VMjr3ba6LjH%&}wLuP7PP)tK^S#dZ@GeJ;oRY@^5K}&K|Qg(4qNKR!|PI6
+UeR(dv7I8;z*ax-
+~rLN#GVXjW%zZB9ruL1uAiR8vG@X?9FmK{H`DYhp!sOH)yLQc`qhG*UTBOGa9BI8jSuQ+h&aa!xiiPDXl2UqNC?T0(kARZehIPD^
+++aY$)#ZFpHRZ!K$9Z#GwRFi34MV{1b)NH|q7XlPMNbV*KGa6(Q-bV*}mWm<G!F>F?NIA~K-QZ!aWF>X*sT6j-
+rGh<gVc`aWtHE3BeGh=dUXH05%Pgh}bY%_3eVrVdVH9}f7Ep%c-
+Z8=L(cQ90MG;4BKW_Mp>c11BvWLG#yQCU!Hcxh}zYeRZQRBlO5VMJ6$W@>9wW@1b+Upa9%Yc*+iVK`HCY(ZCIW;kq5G%a6JR9Iwg
+Mpb1^HaTi<bVX8PYB4xtPj^dSXEZfIH$!%EZ&)@#Ol(qEQc+7+NOMq5ad&1la#lfZSwT`(Z+2gDcVbyHHe^RJYIjO-PjG8vV?ktQ
+Y(sH%Hcd8PF-c!`L~U|#K|(}OVn<?2H$zQ!Z+d!gR%%F2a%eCuIaD%qM@Vf^L~Bf1NmzASIZ;G-
+S4ea<I9YN*En{IsO>TBLL1HaRT0?a;IcaZUWJF_DY*;XLLsVHaX?k@}ax_hDS}k`{H8MhTM>ke?acxsFXLw3OMsh<kYeiUSb$Bgt
+I88BjIBj=RZ!<D+K`>EBQgL`zX+|+$P*gT!S5<F%VKi}Pba^&5O+s{GOImMgNMkKdS}itBbXizhMN4{SWpHdoVqaluN^Dk6HcUri
+Z(3(+F;G=uV^2{+VM1><b5JcsaAj;~ZDU1QNk}j@VQDcjZZ|<sI8t&&R8ll<X;EQlOEqJ2Fg0#@MtChVGI@Dca7}1ob4^%nS58?%
+OLlc)ZcQ|FGh<XvHAHtxVrEt{MQJ%=Ib~;0L^fwhZB0#8OgU*cF>^?DFfn;XRZVX}VNOwaSUGucGk9-
+rWoLLfS29OdL{oNZLsUdUaWphZV{mmcR5?RhG*M7?bS*J7HCIbtGFVVbQDjPPWqDshL26J;QbKS+Om28nd00?rbaQiXL})TNN_0e
+dGGj+}YIsC$Rx)U3O?Wg)bTu<$SvhZLQFAd)aXDdST1;eBW?@rIbyaR|WomXfSy?ecFls|jX+>i&Of+voSZYEzLM?ePOLI_8K`m=
+ARCsV=ZBsNvQcy@@VRL0IS4Ub^ZD=iSYByn8N>5fuV?|bDO;BxTa8zVeMpsKSR6<lsHf2*}GE#3=GgfMAM^QvLSZjJMG)HhySuk~
+NPi$5*T6I-lH$hH9cW5_gIc;fZF<NOzWO`6JT6s5eQ&)ISVPa@?ctUM@VliWAVRbb}YDrLRG-*jUI9NG2N^eqDVN-
+f<IdorWF;Q4;RcCKxaxim9WK>H=OIk)UXliSCaCB2dNmg(*GHgLsOHM6nHf(ohLwGb=VQ^P^K}KqMR9RMOVN^^?LTFc1Voy<VYc@
+@AbW%k!NqA>QL2!9@Okr6wMQl?@S$bhnXnAsJGIDH4az<5cLq|z+F;++|a7<)zGeSXbazRs0MKEDTbzyQxHfL>3S8jJSG-hfvc4b
+Izbv9HvGIB*TQaL$AFn2g&Yh`0_LSsQ}Ic94%Hg`d2QZq4ZVQw%>abz}cZ&pTQSax?%c6Cs2d2&xmcSB_{G<8d3aZO@lNLg=lb6;
+a}L@jYPQBzK1MR!6)a9>PJSXXp1NN!(xW^^?+Ls2zIQ)p#JcX%*xNlHgfVM<?lSaWi2L}X!gT0=EgVr(;EaCB%+cX(e_Q)Df0RCj
+P<F=1awaW!aSFf~e1WI-
+`{HCjqhK~PIoc4}XFax`UdQ7}$WXhU&fGjvlya86QmK}S|_NJn;cT2xaxIb>lqcxW<OZF6d4MKM%PWKwEwW_VLEc4$y;Qb{sjPey
+q}ZbNKHNNi?PayNBYN@8hwMnq>!O-
+FicOJr#`Ni{@HR6=q_PG>nbXfZW(O?EYUIZA6<b~sd5WH?iIdUbSCa&bdLL0DF5Ra0MfI5k0Pc5-
+iJRa9g$Xku1#VRJZlcyd}dN?Ar$c}P%VGe~q(O-
+*=hZ%<=aWkXYAc~vubXKO=sM{G|<Q%zS(c6TyZX;x=9QbJleOIS*JMQ3C=IcsiHbTx5iZdq|zNpE*<dUSSEM{+e;SvXQOYjb66M0
+QU}bTMsuOh!dobWCY=R91ItOEE-LS4wJicW-EQc4b#bMmbSLd2C~HS7J~}PFG@0aye;oGk8-
+^OiNQ(Mnq*yR8>fDcw%izZ);adLUwI4Z)r7SRyIR0H%K-&Xl6=jG<q^JO;u=QQh07fNHJ(vL^v}wUtfB5FiS~mY*SY-
+a&by(b4D>ZSavf?Z%IxuWHfO^Sz%{EQhHiUaA;{aHgIY(S9(ZAWl~ghSwml1NHi@uY*bH5M?ph5GD>w?UqMSacVSOPPepTcNosCK
+H$+2dH&8)2b22$WZB<G$R&z{oL2pP?MPpA+RCq^ha%grmSS?jcXihX@GFewuXmv0}Vp>TzG*EdoYcp;%Oj$NoW<*w4R!B{FZeeOQ
+Sw}=tX*YFqYB*tNVslt-WLa%dV{2G9XmB)1VN73FMsG8DRYpTkV|G_!N_0_cIBsQeL1|YsYg11{SVwY1RzpxXcVc*Jbw)OBa5igr
+Su%N1NN+S)R9ZDtST|uZW@|S&YeI2HXj4>Wa$;^~S87jJS#wu0Vr^<<b7D3ySU5;VMniC8R5oyJc5FdvNK7|mW>0QzI5RbPGfF{L
+P;D|{GGBC6NqAaTV{~LnM_5{NT3A(OPE=%gbUA2qT2*Q|baOLFS!z@?S4?tdZ%8&cT4Y9bZ#8jGW@TeRLUL?jZ8SA<W^qPNPDEc>
+OD$znT5wrrc{g=*Hh5xoHB&KoYgR&faAa9mRCQ%Xbu(;QQY~j~RZ~kxV@7ytcQ8yybW3$=HeonzNI^GtGcaaNY&3F8MRi$CS9wlk
+XHs=-QbA&Fd3AJZHDfh(P-
+rtwSV&GeQA%xLK{YToG(t2|b4q7gOhGtmd0J~tFmXmxMm8~Da7Jo2H)L#5VPZH!cywoGW@R)~IAcjta!)ifH$p{fFhMh8W=uphHA
+rq)MrLnLG*eD@Z)HzkN-|G0S$0fEdT2;zcxFOxR%TLTG%Zs?EoU-
+%ZdgrUQCe?hOkYTPG&DnELo{MvP(d|$K{s<qVL?wsLr7v@Zfrp^R8LAyFll;MR%359M@mz7N<~LZZ){gtEp~84b2vFNH)L*Xc|><
+=W=S<pNKI%lPI@shb$VuJLpM2gad=g9c1lx5Zggl&RBm*7Ms8X|PgG%TPi{wPVq;8HY<f3CXj*AAT2E_lZdqhsNHIZJN;h{yb}dh
+KZD~_&c28e1HAHnWYfyShMs_zubV_b8Z*Ff-
+V^~*NLTEW>El^roct%iDNNzYmL}xNbc40I}OJ_E1a&c5oIBsTYS4DYAcU3l8d3G^SRB(1Sbx|}#PDe&UMMhsyRzyN%Xfb7ObZJdl
+NpogvN@!<lF*jx~Lu4^&XlXWfa!NCBS2lBNPfue=GHy?5I5k!=X=*uDVqZ#kQE)?3ZAVl&Q&d=0SY&5THEu?5aWrZ*Wi3`uc1AX1
+Em2f)S~WvVO*dLgYBoc1O;0sVN^5pYWie`OLOD$_b5AgKYAs(#Y)?>VQfxL&R6<%}M@2GmLOEAZFk)IbdP7lVNn?3LcsD~<GFUJ|
+XF@@6H&!xrN@8SHQZO`DaAR?Eb68k$V{0{bPH15>QZzzqP+DR#RyRanG+BCWPGV<FdUa4^W<f=9Qg3%lO;mPkQB7J`N^5UnT6alJ
+cXu^zb#_ltQgbtMPc=7Za6?gPb~jBpQc*T-a6vL}R831lPeDU5F-&enRyA5wNm*w$Q!;EcdT?tqP&rR(Z(2-
+RX*V%rcyDELV?t|8Pi1RMaZO@IK{ZlYa6(x|MMheBEiE@vPhT~9I8be2Pfs{wS2#9vd2U%xdPQSeH)&2ZNM%t}Sx0G6N;r5`L1|G
+@UoveoaClQtYEXDray4aCaZ6QLO<!+eOG9ybc~LbqSz1MELo-
+=oQ*L&8YIsvdc4;kjK{9x0aZgM^bv8pzbyQJVS9nf$FlSX&Hg9cDNk&IxbaOdPOiOKcS$Z-
+tI5SFZI5bi?N@;XzHBWj+c0)5~b9qKWLojPZWJ*bSWMg%BWlT6pGjMfRY&l0#b3t}_Yj{XAS};OoI4x&MYhhn*LNrEHV`e!*SVA#
+yGIuj_GJ0xOIZkbOa(7I3Vnr}dV{%n3YD+CfY(a2AWq3wWMp!vjZCF-GY+5-
+^LrqaqOLIeKR&sA?R7Gb}Lrzq3V>4DtSVB{COHo)jL^DG)Z(nzBSzl*(T2nAYT0wejc4%;8M^0H|ZA?>0Sxrbbc5q^COf*qqW>QK
+pGfOy2Fl$zDF?ca>LsEBNMNxWJaZWi`Pj*&wLq}0@W<q#*P&Q*#XG=m-Y%oJMOHD9kVRv77MRqVoZ$dd?WKLsBXisc6VlYx-MM_~
+-bu?9ZR#HN7LrY0XNMkd3OILDcL0U9nUtwQtIXN>}PGxLia&b0kSV(tPcS1;ba8NCENMSKnI5u}mFgIpSO=2-
+KEj3eQZgymGS#M8tY%_0Wc4IhAHd!q>RzhxOHBv)1Qdvw*QbKT7VlZ?zHF0rLOK?mrdUrQPd2UZycR^Y+G%+$)VOn%CM@@B2Mp{~
+LLs4&SSVD7VOf79RM>0c4ZZtVmEq6I>cT6`qNpEIDL^nY*Y(#NUHcC%zbx34$P&h$wYEeU2WH?xNW??}^bxm4HGHXFLT2DblP*5~
+McXW9-M@>ypRBBafSZY~PN_SB<Yes5FLQzLYEjM2^Yi)E<SWIPRY-2-
+IY*l1fPjyFmMO9TpICf7{F>Od!Pcm_4Rda7sc5^pEdNyNKaaD9|Pew{ZR8nI@ZB{gQcTZMqL2^tqZg_5Za7r{&El6urVo+gDY*H;
+%Np@FOHArwpYDYm!HCjq<HF;%md2V@QOIUeOQ&w$GZ8bM~OJrnLb9P~4F>Xn1M{ZA3STj*aV{l4ra%OE)LvU47dNWjdHF#lfQ%FU
+2Pf%D#Ek;yBRYhTJRAg9CUt%>gNJK4cL^d~SLRmL$N@;gScTzcQLRvOuGD>w$RW(UbYb{h+bueyuOk-wCGi_;gPGL?<L^p6yQ+01
+kV{k_@QcF2;V`))BN-#5GNK09Ba$`70Z(lWGK}S$lL2)=&R5MvEc}hc9c~n?-
+b46n{GFmrSaCkOYH$pU0F=9q{cx7a5XH;2qF)?IvHC9b>Vq<ATR5&njWnnF0P+@XxQ#WW-cvW^wIcac5cu#C{b5CtUG&y2taYA`W
+HdZouQfW+IZ%Z^%d1OUOY&cP2El*i!YHKYtWkNMkYdAJSVRdjVZ*y-jLoG2ab9hKtS4C-
+4Npg8JOKVn2Ut%?3K~XktYIR>VIao+CQ+H`mVsJKaR9|RqLRfJ)Z+T8gF+p!QV@P#FdT?nqdT&=@P;y#RHB&fgNpeYIb2DXWLryI
+@b#gOJdUsDkWLjBvYhz4ydU|>=FnMG}VMcjyY*I^jVQOtuNJ~UFLQ+*)VNy4EPj5nMZ*)#}R&h>kIW<KwXi9iXVo*6YS4>l7Sb9%
+qV?#<dFho~Eb4e|3aAPuRVsR~5X=OA@R&`1<a8PeoQc+(rX+l&+a#m(BM00gtdTMP)L|9csZC6TJOlvt$NHaNOcT+-
+HPeDX;YjABwLOC=uMs7AaP)br`R8d5DElWmEOLk&GW=?G|L3%}aY))}=FfC?bK}0e!HA!}5W<zC5HbYr-
+S6M<hQDrk!FmW+Pb68VZI8j3}aB)XpV^B&;a%?qPS9EDbLs3LEHgt4kT48x(RW)#LOImU^a9=i0K~-
+8}O<H$nc0*NqUv*eSN_976P%w94UrjP_L3e0IGi*a<Nla^JPeU?#SUF2@WHDlJHdAF{Yg$4wX?0^~G*@<KQA1;INmz42OJ^`?R8T
+E-IcH2bL{MW_b!Rb6Url3EOJYq_Ic|DHaXD2%G&D9}b4GDhM^{H_Gj3ORM{z_lWKcnJZ&XQCSZj4tEiytfQ$<B`O-
+626bX8h2VN7vmPjhrZMnOeVL@;JbYgKGiK~Qu;UrjW0RV`3gaX3>+Wn@M;OmH(xMPF}4cxggTbarxIW-
+V!9Q$%V`PD^lkM_4yAPFXZ;L3Bh^Y;<8qVQX_pX>BrRI9g{<YGp=jVpCZ+dPX-%aCUk%aaeh4Ze?|CVN_>%YEo-
+&IYMJ*WN1z}bx=i2WN>+8N=sjGaBO2lQg3#5OkZ$TGeK%LPH9JDbun~eWn^waaA`4UEkSpBLPs}WN?}w?PG?taNp*8>YHLO{HaKc
+6XLMh1Pe@l(QBhNEOL<Z@OGGnhS!ZQUSaok|S6E6;R4qd-IC4-
+*ZAec{V=`1sbwhJnbW3YvHAhQQV|PnWN^p8^HbF;JY&LE|SU65)WjIbzLTg7gPc1iiEp|jmaaA%*ba`cOUuiRLPE&0+QFd!gT5?W
+PVM%99XLWF4c2s&%c5zx-VMcayGB`47WLGpYQD;n5Oh;ETXh>#nPjY5yZ)|#aQ8I5!Q7tfHcSliJbyR0kH)um?F>YotL}f=;UruR
+ZXhdZ>byahDO;t*HIdC^IIZ1AMGA(yxM`lfPGjMEmF>82dNpDz0FjzTaW=}UyR$(z`ac)^oaAZO=GfzfoNKQ6qcX4NPZgW~hEoDV
+ba!qkCcyu;TM|fdESZ+>lS$Re?Sb0@LG(m88RyJufVK`W9bxmwDcrbA?W=Cr+HhOAbK~ytCc2!1tL1sc(YgIK)H(ynHOG0@#QdLz
+<IXPoNQ)xnXH$*jNOKU=CT1aDcOK?vyVKg~Gc4tX#FjX^bZeMtHa6@%CVL^9lRWNidbxdheSV}fkcUNXYbv80zWk^bNX=zt(Olvq
+<VNzpkWkY6JNmy`hV`6$=XgPRRY;;RnQe;{&YI0dNbxt)!SVvz-FfcJ<G*(|Tcyd)`Uw39kd09$xYBe@SOmKR0adLS_Ra0*@XiHT
+yG*53*Vrfz{SyE&;F*Q>*O-
+)QkQEE6*RZ?&;Zf;UnWNB_{Gcq_|G&yukGh}*mQ&%@*b#H4?bv9;mGf6f@a8opSUpQuCF;{6hGc$O4Mqxs6b3#&UNkVr}L~ur8Rc
+L2WMnh0nSTb#5L3&AQQaChMWJ)<|XlgNVEjDQ}YDjEGPft&HL~?35aAz<$WlC2yOf4~VIBj@(Pi#+lMKf1uT0>HKa5!vOMsZMAWI
+0b{OJi?2X-0KLZ9-T<T1Q4jQ8I92YISIJaxhddWpzSzNJA}2SbB45Q!Q6)Vs&>pMp;96Su-
+<KLrZ!%YEDIFbS+XuV>L5jPBlVCX;e*2RBK~$Yi3DhdTcOFaBF39UrA(lWNR~FHfb|fRya~|Ze~MTSv4|Yb2mjXP&HC`W-
+&ETZ%jutEjc%8Mp9&1WLZsNPjX~xFn4Y?Em2KIOf7PGW<*VJH$!D*Q7~dca!Ox!YFcAtEnh@5ZckcSGIeiJa%MM3M0rPZOh|EUH#
+IRqdQ(v{adcyEO=UJQZ&FV;Gh;?{b2&*;cy}~-
+FiB%hN>@Q|Xl71xWm8vjNp3}EQ!PeqNMdDrH#JCSNJv*$M?o_~VR|<>aW!&9F>yw2WjJ|GYDQ*OZEHzSRB29ZPH9C`S8y_JH$hQ2
+Wluv=Q&Lt`M{`VZOGZauF>-
+Nlabjt2PGd}RGhbO&Pj5#~Zbd>db7EO`IX6yZbTo2hV^u~iElg%LXj5TFHg!d9LU43xP()X8ZAMH)ZZ<(NLRl?Sc}-
+(Nbw^A#VP;KuX=hU{OG0f_LwQJ6X+texIB#`RO>JvuWOX?=T6!{TPi1&CS5$Lha8FcgG&NREK`mcac6c{RR5@^VSW;|LHdK0PFj;
+OyGG%s1Z&r6qM@w)~Yim<qNN8|Jb#7XCLSr>mYE)}wV{~dZHfcy&a&LBbEkkE|G*fnXVK;YpG&o9gWM6YnQ!!dmOEGwLWNBJWOF3
+s$R8d7(G($8?dQx&SXJ2_XLq#-
+6NiarXcVA6RS#@k~bZ9|Pb4yZER8}@QSW{1QHe*vaZfY`cP+4(MMrdy^YfN=EN;6Gwa(XR9Fm7;FGD9;$FhhA{G&M{@baQh^a%EF
+xOldVza7=J{Swb*PXLB}YYf*J>aZ61xLSJ<;GdELdWnpJeMsQ|0Yj;m*T2FX!S~NC!WK&FVMomq0Hg#1?VR}SMF?nKZOE)$(R5)>
+IOImF$T6SMSSx910VR%GpVpd8)G*)>-
+GFfg^M|Dt4K{0tycT06RNLN;7M@>_Aba^#%OjB`BcT#J1F)}nYN_RI_Np^QjHFjS&GEZh!W>irzNP1{EVo`Qqb7L@3XEbnTUvghk
+Fm+X0F*SHOGD9#pQfW(ha&AUMLQg?VQ$j&{aBfs*c4kmdZ&6rGT0~lGNJ>LAOKDDNP;EqTN;WVvHdQk+M=*LuYcpkPVRKYRS$Azh
+GGlN_H)dv6HAhZ%OI1i%O;t%zL0@QBZ+cBbIZ`t-K`muuF)(Q~G<sifO?60Na%ee2NM=w-VrXAbHD7sEM`d4UGh<j~Vofz-
+O;Bq#HcnqMK~*?vacE0cGe%8iG*DS~MouzVR#JIJZc;)vR&Z)&L`7k3I6-S@OnG^1I8|ayGiqW^F>Og`NO@FKZ8>vFGILg9X;3#-
+bXhQOZ7@thc}-
+AkEoE;uVNPgpGjTUjb8k#&HZ(|4Q8966a#UDtR5&nEc~xU_PjN$5Zgy!wEo^FbL^*F%bZSRLLS<8JQFlsFXjU+0Q%x{PY)Vp0GH_
+UASwd22RcAGJFl%#oYHBkyMJ+>mIeB<hWpGMXS$0BLYD`dSIZH)ESz|d(V{~;?O;Be}S4LM^R&I7<G+9DpF=#S+bTV~ib4FHlMss
+ONMm1D+YC%Xrct}`JF=A6mMo2a_a%*jLMoT#}P)SxyWOht6Y;k9IIbSegc1C1tZDDv%M_EusGGt0uP<c{0bYe$rF?U%lGGkV2Z9-
+&pR#8h=Fkx$7Gg){vb#r%cOfy(XR&9D~F>6CLayLmfdP7ZXbYydGH*YjrV^}arb7oU<HDz&1Nk?*XNoGNGa&vTga9T?<V`XGGI9E
+n-
+M0R#aQ%z}TF>7u%QAuAoY)mnAHFRcma58d6XE0wvEogXBXmCMMFfvjtbU99NRW(9$d0}#Icyew^GI=(5LP>RbUv6n+F=|C(a&tv!
+Sw&xTOH5O7Nl8sJI9Ww)V`VaGadbsUa${>Ta7}MHWjJV9H)?KAH#BE*XJ~h9V{uw?NpvuIGgNYKSXNm<dSr8VdPrn3c27`DSyD+#
+R7y@{W<^A4Ol4?nNH;=KFmr5dNmW)YLUndTdU#q(c~V1ZHBD-
+4VOn@nY;{#@bT=|+NHB0qLvKo1VqZ*6Y<fpwXIWoYGE{6WYByC{Of+$6c1%)uL`^nXHcVk|WiV4ib4_MWYhN@)dUttYXfSM7M^<c
+FV`Xo8M`c+yZewy`RAOsGV_8FFM|MOrc|&7HYdC01F;6l`G;v`?advYvG+1&`OK?<iUsiTcMR`v+MpQR5c6u;qN;gG0OkZzdHb_i
+LK{rWFOGITxPe^)gH#l`pF-u8RL}gQFcSBN2SWPiwR8?eTdUH#7Nmoi~W;Jv%Ggd}cVpVl{XGLRSNJVT|Wn*=5MRsCLL_t$>S5Y-
+NPc3jYM|Lqda8+(}QEzcXR4qzoYh+GtQ#pEOS64-CY-wzGG(~4>FlusaZbwT{Ff>qSGD}5OZADFNN^C|sQA=}Ccx^E@H&87wad$0
+vbXiY0O)*zeK}K16UvF<nHc??#Y-
+3F~SvNH@P+2!)NoO&4b#G2cP**uYY*TV)Us*O$HEdc|MsiMNXLK=NM^!jQZB=+vR5dYkQ+hT<O>Q<>a8ogEGBRo~H+5Q4O=(PIb8
+lEmR6{XMR7FT*WoR%<PhwU@ZbNW3VP9c)NjGXWa7|NUQdBv5O>c5_YEX7Ec~?z$QF2yhEp{+-P-
+<gJLQ!imNL5uqV{kZ9WqM0iL}OGmb44_AGHYr<RaIwpXIe35QFe7iId51(cSuZEPf<#Bb~jE-XJl?-
+PeWsJaaLqxc4=;RGDA#qP)1=>Xiax8GgxtAYg9{cLr6AJOF=eDWluyxP%|xXR9abONk(OCEmb&hHe*&eM@ddtY&l_AS2J33R7Egf
+Yf?9BIe0m4V^~Z@S93^KP<3y3Ei*}XO?G5wYjRp-HD+=}K{8ERG+%U7NOnqdG+$;)OJ+_&YHK-YHBwY^EkiLdQ%g`{Z)|RJb~jOF
+R&6kNYI-
++hFll6Mcup}!HBnS8aA9qCZdY|JRb@?XS!Y^pR%UizI7(78Y<4k6HA#0)L^4P?R!C4)L{3>{R5o``RZV0`YIt)}V?stjFfdL=Emu
+l6XJ~GBO+sNZRC!J|ZEG@4Uol!uUwUmeNK|Z0OKn7OG<8csQA|%)OE_&UGgfy)O>kv!Y*<55EoVkhLo|7MI8RYUY%OPBW=}>}VoP
+)|SxYugNi9)qO;$~HNmFTaa7%7RWLQc^cy2^?H)eNDFiJLVO)W5baY}DrPHS{`GH*dxM>RQ6H%)6nQ$le=ZAN8yH8d?!NOCn&Em2
+Z+N<(9HLsLgePG&=PM@3I$S$1}7Y({lzb#^mFH)3urIb%dbOHx;FHEvKsXIe2ZR7+|$H*9h;F>f<rYh-dZQ#4UWQb=T3V{}D9K{9
+YqPfTWQVr@BQY<f;wK{jqpGBh?>Y-My~XEAzAV^TRcIC5-
+cS50L!PF87CW@<}VG)H(gO>8lCXfjM|ZBH;VN_JOTaCu8LWo1NbPE~73No8n3QBq$@Uo}`ZbYoaza6)5qF-
+b{GW<_vxS~yZ`MQ3?sV>DqjOgU*aZ!LK?dR1XKb3t%;PEs~&LpfP6Vpc6Ma$`?IR7zu2Hb!$eO?5aeWk_dLV`^?VS2;;HXgErBVp
+uXtc0qJ+VmC8*a(YKaEmuoUT1Q1_R!dlAN;5)EW@<xsS3*KcO;by0No-CxM`%h+b#QK4EplvdYdLjRYIHexMQ%-
+6csO58RyA^HSx!SVZ)-ACHcB~Kc0@ODEpusfT104Vd1*#fX>d3(H)TjLPe?R(En+uPa8g5cK~-
+;ML1Id0T4pgwb7^mGPG3b+LoG>KcT7-
+eK~ys}H$!t+ZFFo<X?0XrHB44AOhQIzGI~;FcV|IDV{mtGFjsS7b3|oBdP{h8ada?RM|o&ObT>^^Fl|IiaavR@ZbEQ)EkZU}PE0~
+bM?_L&GjLfpPAy|gY-CwwGg(1nV?k9%OKCS`aW*qra9UC~No#UvUr$RdHg<M5Mq@%vG;2m`T188GP%&|EVN64BPHR(5L1JocUshp
+5H)AkxY&TJEVJ&DzdPHk=Sb1kzI7>utLN`=+PB%1eY-BfOMloScGFEC<LPRk}P%SuSIY=^ScX&@#W^puFGB{*)ZcRyLNmF%KNM|r
+qctkBXO=>kQK~iXMb2eIKYjZ6)cr8t2GgwM^NlSS!Wm!iwNjE}cV{C3jc{58;GiPH}VrybJIZbVKG(k#YFlBmUPi}U1Q*kpnYfW@
+ROnOImPh@3CM0ssmc~UiBS8Pa4Wo%V>Ycg&^YcWk~F)?yPV{%biPjEy>RZcQ9HBE0rH*GdhPe*ApWHMn#Mm8;OSutm7NqR7OcW_B
+IR8M(xYDO(>O+#Z>QFm}qMq@ZwM{h88HC1J6Hdb*=P;g~-Y<Ng-GB`mkOmt*rN?$NZWHn}ZIA%~rZ9!*CNO5p+MQ2QQR8ll&bXHh
+TZF)s`a&&QPXKQ0pIWu#3b8AB|Z)8PfPH1LYVMk;^Rdh;dRZ~V+N>yZNR&ZKZXkt(^Ls3R`Hf%FfP;Pi@IbTvvK{01DHBnDVY-
+%lKVpK>>P&GwKaW*tEUu|PyRB|<8GF2^MOE`E`M^iU4Vp3vhS6NP1Zfa^$a8+bVNljRJaCA*IMs!YcQBO*1Hc(ntc}sa{GC4^{Ia
+z2;T0u;1M^{xdS2#66Lt1i6WOqb&S$0lFbwzD#Xi!yQOiXlRT19ztLUV9*LP>2oXF+LdabsUfP-s_iWJyzEYcOj=bxUM%GfYThO=
+Ea4bxuT2H!Vg%N=$1-bW}-
+nXIVozd2nY@cs5gKMt3kaZF+P<Wl>C1Oi4sIZ)Y%eZ+K8Jd1_%bFm+BdMO8&#I8k_HUs_mgIALmea4~Z=S#MZGFi2HGQEX~fI5Jg
+VGkG^qO=UwjF>+cmcUMVhdR0qLWK1?rX=hDBS6^CRb#Zw%SypXzM`2MmXKQscW^r^@G*(JeS!_gBZ)svkWK3*EZ*WReEkiR#NN-
+s;Y*bipbays&d1_iUG)gUOSu{;VMlwrbG*Wj>S9(HeV?|9$MN?!$OEF1vK}mULGc-qNGD2rLNnb=rbvATPPHahZWJg#*Em2rbQfg
+CidQE9^Xmmp|cQr|6I5$OMQ)fADdNNr|GkP{pH$pN=a7bB2NN;*fRCZ)zc5_vCYDP~*ayLOnZ7^wQMmTXbO;R&eby{LgLp5YZO;b
+c<GICaDH#BWUbZTc(O+{&DR5^KYQEO>cHh6etQEFsFbumzJS5stCa5qvxGdXrdV_{QaI8#YzZ#GC-LS$$}XhlhQPG)sxWM5WLd2e
+TEHZf>pS8{DhXmT=WP(nydSz>oqY)x@TXJ%hGZ)<u=XD~r}cS>n;RY7h!dT&B-
+Xk=+|T3=&&Uqnr2bWAvLK~qXOO)z9+QDQPtcX&xHMJ-b{Wl3`}Z8<k%P;7NfEl6W+cQkKPG)iJ@Z9+<8O=@;AZfPxMF-
+b*YPisU$T6J?`dS_Q*NN6%gQdU<vNJ3^ZLNRSEOHEFBYH?9gL1$%jG+KCgQD0wkMP@Z&Of*tcM^RsMMq+ejWJyRtG+KIWVm4(}Rb
+)d#GIMWlWpy`6PEu26bYFRNWjT2_a708%bZJs#EpS9xUuSSfSvhT5UuAhlS~h7=Lv=7@N^Uh&LrzC#L26_{bTmkBYfEWDXn0O$Qd
+CAvOmuKEGgxL-Y(-5_RWnRcXGc_5Niu6Qa$-_<F-
+vh|Nk&*PG*C`QW_nC^L}NEsVq|S)IB9D)SZ7T(Ff>_LWi?qjV@p(Nb5=!ZF?w%kGFDMdRWfF4Qd2=uHEKy|cX>o*Eoo>&a#2TSYE
+XAEVQ5D;LsMfiOhRlnLvUwjQBz|wbVfH;F-vhpGcs3DVq-
+K*a8)f;Xjn*Zc|%1wZD?&abx>zHLV8(vLNar7PDNsQPH$yYM@mFjN@7t&Y;!PjQc!bxYEnfsaYt=3GIlm-OhH0RYg&0<HCJaXVrf
+WbRaq@Ga(Q8FGdOx=I5seJZ)-DWS$B9)W-
+UuLYe7UZL3lQ0WoUL^Vq;WUQ&>_odQ&q+by9IbaA8qwG<IrDVR%+kNk&p?Q%PlHL`X1fW<p6}R99y~UwKexIc9l9G;?BBOi*@Dc}
+Qt6LSI5uNp?bLWN%4EF+odjbxvw{HAieoX*g9_H#T@nX=QR{R9QlHb!cKlVrynFHdRM7Yf)@%ZbwXXRaa$0GjTyMaB4YoSw?U$OH
+@%|GFe7WOLjwPQ%z}NRd8BEYI8DSa7I~aFi%ToQBzt}aArm|HCAzYbWv?}IZ{(aL~>7MZ&y%mMrdtCYD+m<O;S!*Ge~MiLP$YULT
+E%)az=VgUr$gma%pu{NI5V}RySjBF?wxjXf;DscxgvtH+5roNNh}OFh_DlMr1=yZ$)`zX?0pmHEls=Oh;`(Y<Xx|PiR?lElp84Qg
+}0CIW<R3aWrsnG<i5nI88MzQCL=NL2OJ)I4y2zXmw&#W_VOEPfI~@Pk3iBXf-x-
+O*UvWNpN3SUu$}EXhC{bQfq8RO=Na$a&0+OPH#1EYjI^%L`-2!Xm)ZjS}}N1bZ%-
+&Vl#R<N>W8vF>gysRz`MYYGGzWWJ+*mb!lW(Mp|q#No7b!HDWMgM^kxvbwfsKO+rRiRaruGLrrXXZZ%~^I96_BWKc~lXml`jElGH
+Ecydo|WJh94c`{#ZLu_VWGjB0sOJ90OWjIoES9w}aYie&XLV8nbWkq&mVMRhjQf*Ogc{fovcw%UBHc&WCZfP`Cbu~dxO+#5ZN?}l
+0K|yqHO><RtO;S~2XkS`sFlR7iN={^KP*hGdEjDy5Z8$P)N=7hwW>sxNbvSHvbZJpqZf9q3PiJ9MX+dRlS1o5mT6b(;Y-
+(qCQ)_KxbaPf?Hdk0-Z&Gtea!7V`Zb4yMFk?_<Yj{XiO*CaTVMtd-XJ~q7YI!p@HDPRaFg8<WL}N{OHcLcnM00jXX?k*2VOTIqZb
+wUEOk+1qcyn)8Zev(^c2YQYR&#VmEqY9GYc)zVIZaJ7GEr?|PG(wEYezI^Ojt@&T2(?zW^H3}WN39acXm)|Yf4LLPGWF1IeIm2Lq
+lU&aaDC@aWGFXYgTb}YBYFPHbZA~bT~yYctLbmVq-Kyc~e<gGfiYdMQ1T^NOd_vZ+B;OMKDG+cXTyzG;UgKct|&BZ)$8=ZgNC5Y&
+LOrS2<W@Sy*stXmfgWOmj(VQe<y8Z8%OyP(gZCWnxq?Y({!5T25b3MpIL5GdVY5WOQj-VK7uJL2p=YMRa3yHB?e#IYn)9WKuybWp
+#FTV{~g)Z%ambV`OY|bTw;8L1Hj1MOZm(QZZ;>I8s_US9efSL_u|5T1`YldU8T{c5GNSb3t!OPGwd%WNB1zIYwwtZ8vCNYfLauOI
+BKIPIWjzLuWKtS9wBAZZ~r|PBu1dZER;PS!qaeZb)k_cStrvLr`>gQA1iaNncf1ICWKZXhCm9Zgh1`Sav}zNoGt;Nj5Q6IB7^~GF
+W<eacE68O+sokOgTApFi&YUF;-
+DeN_lQ&QcpuPId^JuNk)2UX>4yoLNha2PG?y`Sz>N2HB@?QV^3u=Wk+UXML29?Ye#l<P*!<ZPBu7SN_uE%XHiozba6#$T4QHLb1+
+$VLN{qyNkKGiP(wp-OH^}4cSLhqMln@sX>B-
+jRW(mBN;E}PXg4%*Zc{TcXKYbNNqRRzSu{jpMp;urSvW0pWqN5^Qe|jzOlC1mb68?kGi*Y1RZLDXR8?tYWo&IkOk!|sXE8%`M`lo
+VNk&OSLu7SwYDsQraZFfCdQCxJO*u?Ka8y!OQ#Nx&Q8iIhQg%-<bT?&HSZ8-
+hRC9VlFi}WUbVGW1Ms9UeYIkx)XIWxPS4UbmXJlAPQ#LbWOGs&JF=}gRUv4=yWNSf9NNg}!V@+sPb9!iTFfcGsa7J-
+(Nmp8GH&04OQ9*cAcXd}tRBKdhRYo*yb!0R*Hf?ooW->K&Mq+VOPH%ETUsH8rXGCRXFmZE3VmMWFG;(oTF-
+T20bxdPvbYnPjb#+WldUi)jX;x1#X)}3bNlr;^bzxUHGfz}{IZa48Gc{UNPD^b#b#_;IPH1d+GHXk9S~NvhYB)hxVo*#^W@|Y`Uu
+QOLWN&zKS2aOTOLsU=G)^%^SZ!%@Uqg6jSZQ%iOG<KOdU`feG;?KROI1r*b9!l1Z+Lc1Szkn2QA=z@YB_K<by7JkUsYK|Ye-
+B>cQrUeIZrKUXlr9mVlYQ;SXpd0OH46pIc7*{YBXO=LQ7_OZ7pmuZ&Y(ubZS&&YjRq5IZ9?~EpT!~F<50SaW{2ZaBp^KFnVivMOZ
+gWUt=|Qa8OiBPH`}DIZI+}L`8OaHE3EiNm4>|WjSb0YEX4GUr1*ySu!zaIC5D@NmesoZ)0~wHD7dRElxQtW<_&hH%>NFPIGrSG%a
+CTQes9hRd{l1W=}FvUr1wAS#@PeXH8{RSTSWqHaJTycvmxVIW>7scwb~iZBbTeIWjgjOHFQQHC8ihM{ziHX<|V&b2w94T3A^{SuJ
+W!Gjvv3V?uB(M>ujdOIkT$QCVy-ZgfURRB}&8b1`c+Zh1I!MQdw$YB^Y8XGU0NSVLiBHEeTVcX~K+QDjR<Xl-pVZ)!9$Ica!kUqw
+i1P)%|+R84bgYgSo!Q#ns{cV{_sSYb6xc5hdBRyJ`hHZf>WZFPEQX?iqoSaC6SX)R=GRCZW2V?j<?a6@cbRZuibWp`p?K~FGFcQi
+3XRY_%ILQi=xEnjp)ZdG+`NM$ujWlc?GV>3}yR#It0X>M|Lb97QuOnG5=VrEiVVo*<IV{tTWd2uy)Xlr$JPg+7_dO1v1S6XCbNl$
+uDM|f^^ZF6^YR#r7%O;>R+c5ZD;OnGcAHe_!&Q$a#PH#9g;X;ey3V>3B%RW>nUYd3mhNKj}vO-
+?m8a6&?LF=S?FXl+4aQDR?0Su=D>RzXi{dQ(emZf`Y2Zb4#tUsGj7I9NneXE9@8Ek<@}GA(jzXhutEI9XFuRyA-mQZ-
+O#Yjt5WEmvhZV@h&*FiS;GQ#UkrNN8<xZZ%eSWMgViXl6HXXi9B)OE_k7NpeI+W<*#-
+S4v@XIASqMQE^I1L_twDOKW6LY)Lq1Y*2JqNNHJlN<nu>Pd98vYe!dTW-
+)JSd3Z)Kb8l!eFjaC+T4`29YB_9WPHk2)Z*plzFhMtOR6=P~VP|AWVK;U{SYtFdK}R!caauKVH8e(5N>W)-
+N>eZ}Lv409O;dJyP<KT#G;?-VPh>Z2NnbEUZbV^gY*tHlN;OL`Xi_#gF==skEmlu3RxM{pZFNC+S8ilNMKM-
+$RaRwncuHhJWkPd9ZdYtkV{bV!YHL?fRYox_L{w)(SY~K>XmN9MNpW#<K{r}-
+SYc0kW;k?YHcWU+Z$vp^Xm@5ZXh}F@cQ8(DEk#I3S};{HQBFf{RycN0PdRCFIcRw@L~1f$XirmYL}x^BZgMv*b}dM4Q#4IcVKg#O
+YeP~;aCv1!LSZ+0GdE6IQdu`fS2avHNl!{LQA}A=Zc;}|FmqBkHZxIFcUM$KF;7NDMKD-lNOo94cxrb~X-
+HILN>6lkN^wwHb!j(gWHMtjaX4y2X?QqJL^)(KIC5b|OkZd)Z&Gn?az;~XMr=`TOKw$3buva|Xf0G$aYAc(ElV&=c6LvCH83+_QE
+xL(Xl;2lYj-
+n4ac)UacT;R`XH9r>XL({odU`N4Oh$A{X>fQ~OKxp5a&k>mR9H`0S5`}UL`Y~>G*)&qWJX75dQMJ8dN*WoF;iDZRd!NRWKeW$YI$
+{5M|NveV{>FxV^nK)L}_GFSWI<Ra5HCjXj*hqZ)I?6I5<~KM@uv~XhTCVQBQ4oS~o2?N@8<Za5h>pYB^CzT26UJP*7_(SY%peHbQ
+b=Yfox+RCYCTR#Z=EZ*fa+G)hM>aBwg%c4%Z`dP+ubGD=}#Vp2tLW^8gyZBb4~LV0L0M0Z0;T6uYHUrJ9-
+F)(&xQhH8bX=8CybX7w`R(W$mXF*q1WKT_XVli1qS2aOeW?^t<S~)mWVP{oxW^FcKRcSadT1<FJSa>sQbWvAtMouy{I5I?8RaZxN
+RCro3RWUe0ZDu!FdN(vwEm}f&NG&;acz94ZNHj<-OkZP8QgdrUN;FMvRcBZ>R!3H5WI1MZLvL70Fhy!qby-
+(9RB&`_dNWg1ZB=(`HE4EOQ*TmpX?IF>cxhrZN@;X&cw|IOF<&z{I7e?*Hey0VZdf#LNHkS4LPl{^d2DN9Xk|%9XmL|`Em=iNYfx
+cTac*~PVo6$Lb8a+rVt8sxPf0N?RZK}@MPfx_RC;qYVp&H}SXXmORYOBdcv)s^ZgOTtNpnqNYFb2ca#dncUvw~4VsB$#GD0#;c5!
+AmbZ2EjRdRZ3c2sM0a5HmhOEfJ(V`5rkP-
+k{<Z!%(GIB7X&N@Y=BM@UC!W;bbbQ$|NJS1o#CQ8hJMZ&!CwR%uvfYjkTfS}|EQb!<pNL~v$TVoiBkI9V-
+hb#z8cb!b9mbx2lPHeye8ICV&GZ&`VGb7N#=SZ{G}FhN*fH%MYNQE_iaRabCPQZP<$N_jFcFib;AYENT!Yj;;dNO(#^Z#GV6M^8C
+*HBLluN=s&1MrdwASWahSc4TojNN+bnaBfjJb2Dg3W<x?#T1;?kZ+Lc7S!Zo)QA=7!d1FdXW?xNiFj-JAQbTDrbW~SMb2l_GH)>B
+yEoDqeT4-
+8mMrK!JL`h6(VpdI5YH(^}MQv_EEoL=lNl;jDSzlC9T3AbDL2Nc`c1=Y&L^4BbFga*>SxRPad2UcpS6Mc9Vp(TbLQYgtb69slLUA
+=>SusUzR!w$JL~3<*QBZn!ZbnCAFk??-
+QF=}_OGkM*Mr1=XN^fX1Ls4jGc6Vb$L{C+BV>nAQUu0xOY&J$MP(x2@WL7bFNO?g^Qf)S4W-
+v5aLUw6SK|w=LPHAyxc}6&BOhsQ*S7S<JPk4G`PewLOG*CHOcU5atLuFEPFmr2bWpP+}c2#I?cyd}&XE`)ccP(vEc{WT-cV~2Ta&
+tjwQAsT^XiQ~HbVF2hM>At*SWbCMVMsYfX;x+}I52W)b9F~VL~U|0Nia}EcQj!{Q!-
+;RW=%Lva#T)OPj*9YH)dEzYGQd~cU5#xbV*cjHA7fMRYzlUVq;lzIdpMwR7F-YPfKh@bvAA@Ff(*|Z$Wl5M^Q;kQdvZAd0J>{O+-
+w3Mn!IJa(Yc!budF`R98?lM@3R~aBz4qX=_MPWH?Gjc41*jXIeHwct&qHaX4dmayWWdH+5f1Sxi$wM=(WFRYq81P(f#NWLRluQfE
+g|L`G^>cT8w<G*nhHYHed?G)hH8Pj+Kzb5eRoK~za@MN4mDX;El&NO4tEEk$i`Z*O{7dTD4<S!QxXQe<#sUpRJkL~Tt^S4%iGVnb
+?WSYKvNL1r{~Iaxz`G*?V+Q7u9+Rc%;$ayM9XSyN+oM`UYRNJ?Z!Z%c4RP;^;PYDsT6W;Sb5Pk3ugVR&RwcsMyoFm7pYIWS0hIAJ
+hJIY(D$X<BGfN<l_Yb5v+jFgI^Sd2KC2Q*ALzcQH|VI7L%(K{a7bVmCHdH!)FVSx$I(Q8#E#XG3B}MnPG5XJutnctJICPGVy*Y%x
+`Nd1_{McW_5BQfM<pPI+fEZZStyWkGUiMO8RwT0ui@GI3*2Pf<y0XF^PONH=6iXmo0HH*;@QQbkKnSa3rzVpe1@QczMsOkZJVVt7
+$aNLEyGN>Ff7Us*77IAJYSXIgkeR54a)R904OXiqbCS4nABdTnh)L`7q1Oh+|SL}GbqZe=rKZ8lJ5VQ^VwFiA96ZDwCtYByq5HD)
+<eXkSlkOg1ueUu;xEXF_8)Ok!VkVN6s^d1O&*Q8RF2dN@ydQde|kGBR~-Fh);7S#nc(NiubMQB-nGNqS3cHF`97XE{|iHAQJ=FmQ
+BvZevVOc4<LsX*E<;H%?J(QA})dH+494R9Z1GZf9ppQ&)L*S2j#nSaxkKMoTtWbYwMSWl~T=QEXa6OGramcvE6IWp!3#M=>`>cUC
+QKa8^QjZ)Z(!WHD@ba(YHeI4yEdV>o9=Q9*HGctv?wS~N{{VnuFmRY`X<ZecM{VpBq7WLRHUEo@GAQ#V;KVp=gqUsX|MRby9fVt8
+3;QaN%qN<~*jL{MvJWOqYKc}Y)cSYb0$S6FmQaYQsNPH1;ZV^(WgRBdQaWJ7N?LqbY<cVlKqG<rvJNlG+qN>6NacVTlgXK-
+$8L0@xoO*v;uWo$(=YFSM+dTvBTN@_@0SyNh3WouDIOL%rvT2EtFb1_#+O-
+Mm%Ze~O@cy?c3Ryc2DL2h+tR#SCFcve+pXG2bIMs`YOLUb@>UtdXQR#0*?N>ny<Ic#!HV^%q9IZ|RYQd3e#X=q7Hd2vWmXnJCBL_
+t+eMrAN&IB#Z2N^dq$IWc)lNG*77c2GxaPEKELL{LscIde&MMmSGrS#~fsW@~g|N@YxMG)P2iL1i>lMPxB@L3vG7Sz$FXOk;INZ*
+pO0d3i*7Ekt5PVo-KXUuZXDcV=%(c`|Q9c2G2Gb$3d6Z%=JTQe=2pd3slGZ+b#gc6nB9PG)*(NNY<pV`o)(MoB_xMmAJ7LsC{TPH
+0(3Hf>f`b8T}|XEky%Wp8g<Fgb8dMlelQEm1>4L2Ni#LU&(TSxjOvYBEcCG)FabNl-U7S4(hkWn)82En+ouMJ-
+1+I73%XX=yWVQFljGPIpZ(RWf;KcQ`m?T47~rW-
+U%aQe;?dNNq7KG;CLHYI<fcSZFm>PG&Y^cyVP<c5Z5DHdtt7a$;*$Xlq9_GgnYDPD5l+G+}Q@GB;OucVaVRZ%1})M{jz1LpW<yUs
++03b3;^8G(}BeYI8|KVl72sa&}*6VNF3TLRn=&Qh6|GK~89Bd3kAPaak~KN-artLNH@vdQUPpHEwA~F?LloSW<3EP*p}@VmL8+Y-
+MIOcz9@cac53<Z)8<fW=%Iia92iSXLD0Ab$3c?L3Kefa7J=WPH$33a6wl&c{OV@a$#mSQgJwPbVYAVIBP{QYHm|CHDz}=a$$Efd3
+J7XHFb7NV_!jJGeUW2YjSmVXJ}P4XjfQQH%>@NbVXrmZFyQtZC7MPR!lQhRxnv=WNB<ka!hSgb4PYWPG?X~G;TRrFi$~jGf+)cc4
+}E#P%S|;L~MF_MR8|gNKIx-VMJ1RF?umZQ8q<UNM9{sGG<RldNEX2Uu;QjIeK_gHf1$4Uo~1`Wi(V;Y&JG|QZ`{)MMPmwcu7-
+3NNO`=IYMx4Q&MF)P;obLbXI0&RCZQOaxphFEpK;ONlS5TNitD1VJ$^;H&J?WL1|V;aCJgvGFmlsOEh_FcvVkpZbCL#Lu+t%XgOC
+;MsZMAGe=BzXl_q*O?gaFX;ETBGf7fNH)%vQazs)vM@CU$F*#61Msj6yYglkGF?d#REo?|;QA<rpN>wpIT2xb3dTv@bOF>yqG*~f
+MRbN(0RXB4-Z9-~vNn}hpZDTM-Nkw>HK}Ak)HfL~VPBU(2MP)N<NN!42QdTupH8EB~V^n%DMN)1`IC4gIYiVdUMn!Z^K`m`<WJot
+oK}ULHL3BiEcSCP8Pi#w8S8X(OS!qOTSZHoAWnxw{G&eYCHAFHpOIj^&S2=SqZcb-tPERpMc1K!OPf=G{IAmg9OEpJ#dRS^WML23
+#O>JRVXkl|#S6@$3MrSv0Mqf*Ac2F^FEi`j#R5(_3Geb31SXEU*Y<XEYS#>dYMmAw=QaD0dXgN|jEp%~WIZ!uRa92!Yb4x)~GkJ1
+%b2v*{b7OO9L3M9ANoH<GHFafDcx7sAbZTQcR#rk#bumkNNjW%gGiz^hM09CUVm4AZO<`DfbZmHTYehI~SWJ0(ZA4R1ad%X9T4rc
+PYIS*EL^f<sWJ5MfY(#ipO?Y8sFjqrVG;&L2FjzBIdT?lOW-xefRWwI%ZfH$$NiuUnaCK-_P;6gwZBA@cMM^SwQ)EbZT0&1+Hgj-
+BXm)UHNOe&%b1-
+OAGFf$IPkKv9Ep9Y$Ej4#kYiV_LV|Pq5c0)r$P&imHXf{JqFjqBKY*0*QLs&>NK~!rsYGra#FfdYKd2mo|ZAVdOcT{ReXL)8gNm4
+LqVPRitc|=1`Q%XZLS8I7nd23KkNi}71I9NqEXhK?ZVQXV?P%toINJCg>a&=j5S8HcbR8~$%O<H<cQc`kjW<p4BQfFd#Lvk@RO-
+@o_Y&TMBNp(|4Y)WuPcrY+#a7SY>Yg0!@Q)M|rOlnVXMM7~>N=kQHS1n&Oa9CeBXGe52cSU$|WK48QQ%_-
+8HbX~vP%UX=a9LMjIBRZsd2B;1Yj;{RPIXF7S2J@kWk^p&X-
+sN%YguqtOJ`$BElzG}Zdh+ZYcMrLMpIchT6cC+X>l=hacplhaCS#WG%#8=PG?MSFm70EIb$<QP)bH?Fj;zOa(Xvrb5dAET6RlBc{
+4CyLUn3vPiJRXY%q9MHF|9@LwQkoNHkPgMM76oUsy$SdSyaHY-DwAHfeV;c2+S+dPZwccxQ1`Z)8|>MrUV4Wp+X~V{bTPK{!D<Vm
+W3xNH|7cOHDyyZf8nwWpFYrOKNaNY)vsob~SEPYdAz<PFiv>dQ5n9S6@YCcT`kZS9wKGMNMi^He^UOMo2+%VNO9(O*MH`ZAWEJL}
+z+hH%4MPS95qXVq{fPMPXqzHd$#)ICNJ=M^{TSX-QW>IW}urXH_;<Zbm{mLorrHFnTyhbWJT`YH?J0W;8-
+$Z$e8%VQx`ZP*ZSKZck5nabjs|a9KodF?mH&YcXFlR%&W;UuR8tIAe81Em1{ySyeDKI7U%XWkh5}Qbj^_cWO><a(6^)S5|IPdQMG
+HQ$}KNIdE2YZBjULHZ^oLPit#tHc2x$Y&1AVb#re}WKmFNPe*G>cVS6JbW~(hV|iFcLR3>{V{U3faBN{>LQ;8FH7z+dXHQLXUq*U
+&R!vT8GfhWnPgiPEO<!wmL~%K8VRBzYRZet8Ute-CZFe_#O>uWOEi+STRarH1PcT7nO)z>zI5l{1Q+P*FZ!mIdF-
+<~CWkxY{VtGqhZEa04aYJlzH&{1qYgA?}L{d*PZEkEqUov88Oh#BYWNb=qbarVnQ8{66Vr4j3Q!+V8Y<6Q!GiQ2FP;X5+F)d+haY
+<n@OH^=AaX~m#dRKQ-
+R5?vpOLa<QVPi%`abih1SV=HtPhod%QCDj>YD6(&cQZ;#FimtrOGQ<6G<kV)XGTwVcv($2Nj6h*bb5AYQ%Pt-XDxSFS$JP|Hdtg)
+Pg!g@Qd4GVW>QLJK|)zDb}~0bXf<zROhq|#OL;{tcwcCDG<HmDQhIe`XLUn)R7y)|O-
+EQWYcyJTWMnr~S5q`ZNP1CbXL?0vOKfX1Uq@&)Lr_<8Z7oDhR5MRiSVA{bPh>PQZ%s2tMp1EQT5>Z=OmSgMX;64!F>*ykaY0x`Oj
+S~FRWvYnZ&y)NLN!T6Nit7#Z#H;rVKh@|XEa$$aC2yHT6suCMsHGYZ9!6JK{ZWoF?UC4Y-
+L18PE<olM{+hYElP7kPEuA)Vt0Bsb7@pES!h*iYcg6`L1tHQYI#R+MRh`FMNVx{Hh6kPW^HkHRyZ+uGc7e`W@&d~Ojm4QQet{=LS
+IF5SZH}hPIy^Qc~Wd<Y%*eEadB~0T0${Sbxd(pNMBB5WkhjycW`ZOQ$=EKRbyj%T1howL|J2JLSjX4QduxXT5MlQICD@+LrPXxa$
+#pMY)wXPZ&*w=O=(k5LT+?OSy5zKWl~>hGgV_kUq?YuG-hsEK}$n1Of+?7GeT%mEm=r)RCzdUXG2LvW<+U7T4YXVPIWb6R(U~pNH
+|7gMM`N#Q!PkOQZ!|CY;1F8VKQwwSWZM_Uqw$hRcA0%X+~^%Pia|JN=I%rc4=Z^H*GRjFmGdWZckG-ZbW%`UrR|hcu!hdX=_n7Yh
+ikFGA&R{LS|M<b!u5vL~Su{dO~<ba5XbaT5~}-
+SwT!kZ!~pLaWG3vHA6ITOf@iLFmN<kO?qo=R5DCYMP*E3XL(IiW=TbEVmNejV{%q4ML}nAW=&{8Ygce~Lo{DeXK`p+ZBcqyZ9zg&
+N=$BAbv90UOEYama#3+(Z)a>xL_$P1F>`BCX*n=wcsFuwEk{yPWom3zZD(XwZf-
+F(aB)jzYf(&hbaYNpVophEa5HdMQA9O4YD!O1P;_s4Y*|7rQAsvKbWKudX)QTrHFix>a$jUeVM|VPZ!IlQL}W89WOZsqGe~D@X?k
+-}Rb(?cbW>DvG-Nb-YhPqXL}*w~Vp3#JO+i61Pen#VX>(dhMpHF(Q&~z(QfpsJH%Ci$L1t-
+hczSb4O;ts6a$kCINltWEOImnoVr4Z^Id^JtV?seiGG|gxcuPk}H*ic;FjG!(X-
+8pbH)umycVk*cO>}c>b4X!kWp_btdN^84RXH(GPft)caWHByO-o^ST4zx>PHQ(*M{8PNF;HQ5G*D_%b8kazMmA?vSx{_pHEBg<F-
+=87Gc7T1T54i7Hg0V*Z!}FUQgu&4GEh!)SZYRAcWZ5VOLRqRS5re~YFAG+GDv7fP;75yGF4e?PAzh3bu&t5F=J{)a7apLdS+i=cS
+ulQRV_;`Zf<fgc5i7hcuH_<FhfT~cuaL_W-
+T^GIZkOdZe>w+NJleSWlD8#ZbWcaXLWiuRy9&LdT&iyWm<DKLr_6+ad=o^Ms{ImPhnbbYj;d~N>NuZV_JAeGgD?*H)J+7R(fxGLo
+hUUd1_5ZO?h~BI5aeOGjB+DXJ0flO)xEMR#S6LGi5DIL@-ioYfW)VIaf(<axGU`RZMhIT1#wJG;(@1W;0A}L1{-
+rWl?ZhI9O#kW^OHWM0zztN-#7+Yc(x&F>`rHc}s6`LuF1zc57EzFmEkOc1uKdP*q1)b5n9^RZ}-kd022&ML}?8c~3`DXmogOPj*-
+_Utd--WLGm-b7ORMaBD<baYA`yM{!eWL}YnxVsJ7xYDaQUElN;pEq7#Tb8m2CHCJtHM0PeaLNr)bIA3;TcXTv)M{-
+GNL{(pHRZVwxV>VVYR%>-~M`=YtPgh1yNOezcW>;BiPC;>0FhNB{L^(DyV_#2ZST}MuSukQmc}q1gSvhQHazk-
+7QFl*aGI398d1FOKN^xvSK~7e6W;Jv<bWdq`EpBURNp(Y0Z%k`rL{Cg~Ic8NuFiCP}ZA4RcL0M=rdNVR%Vli`eVsBYOMl@A*R&PN
+tb4^-DQ!Qa)Mr1W{QE^6dX=r(IRbys(MKUooHAs0)Mq@NoV{A54RW?F&cvy5ZWK}n6dUsM-UsHBeK|yVBP+D$tVs&<QaBx~?Y<e~
+|d1OX2aY|-mLQ;4^N>5c(Gh{JYG&NUPM@?pDY;jg}X*5`3a5FGzN=bEPF*#CKZ$&m$NLOKFd3A4iW^6@8P-
+SgTNOyQgZ%JowUpI1bM`cn*QgU~4F)(y7PBv3yd0J68Xm&<4Y)wvWad<X%X)RS+S!qIAPB21tOGsr}EmuP`X*X{-
+VtPtgP&Q9fYI%24GHqE>H+E)FGE_uuXnHqJb2TzrPBSr1Y;Rd}Lso1>SutxcV>DJ_XG~91HApmga&>rbH*021MKeM+M{G$^H(xhN
+HF;2IH$z`AFk?7*MnYIIR8nO&G)HttRdY>hbZ$jUY;$cjWn^wQa#v|qdSOIaMN&ydLwYu9VrDIGWHV`VcV$s`c2Pqyc1KxRWHokq
+Oh`*Ya%g2sO>kd1WlmpVbXqq-WH4%QIay~+M?`pHUu9KgH*a!SZ)jg%NH8;PQg386Uou&EHAz)rXLC1ZVryedcSlf6cXnA#WobAu
+Z*w$iWn@HVbWU+@MMP?NGiOF$SZ_vccr!CqL2z?1GfGuTV|8Xmc6VqkMM_FHWJpeRV>U=laWp|`XhL&MG;UaJWlmH`IA>{8c{ejM
+T6k$+G;3;1QCc%uPj*C6T5U};V_`x=VQqI}O*mzAa%@F4XjM`&Z%a0Cc{O8US9eKpST%50S2;6GUv5+}YeQs0dP`wvbwNmZdUjV$
+Q!RE(bb2*(Su#gvLPSh&YGhedR5@R0c}QwZZ9{fPHFb9_X)sAGbyavwMlwWHQDjd!Rcd!dY<PKVIb~{8Oif~DMPEo?c~mh<R$@^|
+NjNb_c28G&PAybVQbccGc6dZgMr?9$aCUETFm6{`GG9?tIaE$}Q&>}CLvKt|Nk=qBH*ZZ&VpC^Ub5dVsXjUz4NkL?2Uu;xlH8M#=
+Z)IX(cTP5UczIQ4WI0)GYHwvtLNP*lFlSM4Eig__Gi`N5XHQx;IdgL@cVB99PgZ42ZEA9QQb%wxQf5a{YFKM^FiApgZb?UXZ*Vd#
+ZdGJ>aCA|4XjN-gWj94Mc5f|gNK$SsLRBq!G)YTlK{-w`S9v)$VQW=QL~l-GK~`-
+^Vryr4V|OxdbV_k!dPr(xb!==jFm_BiUu;BdL`q*_I5BoPVp%a*X*e-
+6Sb1qVQBrm}Omc8db8szpZb3(JNqBf+PD)gAS5{$RIBYORGjmE<L``#NZ%j30I5JL0K}&02F?eNJL}OHEYcNf1bW|-
+hEmTT(Qb9skHBfpuPfcG<O-^G<NLDj5QB!eCd1yINc0p-
+hO=nV5c1%xHWHod+Zg??aLThMkY(+{{SyDk|OEykwS9oP|Nl|7uMs99-R5)gNQ8Y_-UrjA*MlE(rY-
+4(CN^L=Aa70N$YC=;rP&7zWO)+&aQ%6K|Zc}4odRcW=FmN?=S4U}dMoM34Q&~z_ctTA%Nm*8Ud23TqNOVqaS6N|6L19KuPC0H%VM
+SVSW^`CEL{4%wNLNZkPiabeQguRNLsMyAFiT=NG*nYmdR0+lQ)xkEVnuLnH%muMM?zXdR(5(zN;pI~V{TG<cUXE<OKCD|Vp?@DSZ
+FPDabz`3W_ou*I9PgBL{C>rOgVE$Oi64|MNCL<M>tw{X>n3cGf!?&dRlfuRykK%OnPZ^L0VT~G;nV;OH@`eQ%iMbIY@U)R%T&&Xl
+!bEQcGnwdUY)=baOK{cvo~+Piu5BNO5XmbvA86O>;svFi}iyS#W1IIV~|^V|PhcM?rLBG<0oYVn;|pcXdrUHcv(^OGHpZP-Sj$R$
+($!Vs~+7b!KZ?W>HN<aWZgoUpP&8HEJ?qa9UJIYC=kKP;D@GI59Xfcy)PCYEpSkVN6eRXL3w+OI1=rdUi`tQc_J<PESlqWJh03Fi
+&u8Z9;K#Fla(fc{p)wFlc9TZ!K|8c1JdKL3LGXVM<bUcx5m%Q8;T@YB5P-
+X;Cz4cuZ(&NHS?Lc0z4RYG_S2P(^M^bVNcmVl8V=OjuB2M>KduL2-
+6aMMh;cS2#>lQ#EE{Qej_kOlLuLdU01ZNH8r|Peo8cHZxyyG;nKdFjiJdPfc$}dS^&>G*2yOOG`&uWK}S8YHej=dTDn;Xj(I4d1P
+W#V_#8oW;bqQWN|@LM=)}FQ#D$4WkPOKGEY`>P)1f`L3(Xkd1f;<YHN3TdNNILbWlk+cxh8oOG<EMQCM_KGd4>?UsX<ZM^!gyLRw
+TpSWtK~SXOX2H)=*=Hh4BuY)f!0PhU(lMQJihLS{BtZ+LNMZdz7xVL>xWV^K_YZ&^@sFi&(sI8<asZEH(zMmS1MR8B!gPDx5aQf4
+!6IaES&MOs&Nc3NdkK{IwuR8MGZWM*kfP-tROLwIvEVKY~HOhRjBI5Tl%MrUwxS2Rj8ICV;MYG`G4adI<Pcv)<6NO?1NQD|&RMPq
+3#L~}=ZXe~EZG;CIPSZy;oF;-7ZVrXtrPI-
+54Wl1<QQ8i{(cQ<llOGa3Fb~126Xfsw~S~PYoFm!EgT2xkLYfD0JSz=c)V^~T~a%^UAH#SUTNH$JLHc>f6Nl{ubXjpS}I7)Fhc0x
+s1F={nKX;*D>OjcP<F>_BxNKRL4Hg|0>W^Yq%I8<3waaBPrEmTlAbz)abR9Im&dTeQGc~NjmW^GwfWM^)AK{9W0YgAfiHdk+OXj5
+isF=%FNZ+JmjQCN6+GkHjGXiaQcSTj&`H7#aEQdMY4Xj5oybVylAZZb(sa#Uh5ae6p8Lv(R#QfWy;O>ufzHZ(Rzb8$^~G&FibVo^
+s*Z&W#NdU8xcO=D?EH&9G*R6=S>ReCW-Z8bJ-L|Qa7Gfp#Yc58H6cw~5FW_oc|G%$KiWkpd=T6$q@a#uEJcWG-
+&Wkf?ZRy0m%O>s3wVOeEaVnK6haC9_HWpj37YD_bAP)|-&VmDMbb1hPDMps2}c5P!YP-
+As7XhKtSHhME-c}_`1aY|7!Ghc5tYi>nOY)(>Rb#*gqc5-@GS5{eYVqr@~Uo$dMcUNm|c`!A4G-q^bLs3OkY-liPSz&T>cXUZ(b5
+(3&RCX~#OG9^PV@7#qIA?lfMqxH?Sa>&OSy^jVWLI)?PB2F`X-
+{KIX*pL|d1z2!bWB4xXi{Z$P;o(DYimzycTa0dR&+5mWlV8FVrg!6P-sJ0R&Ys7ctlAtbZj^=G-
+EAVZh1L1b3|ckH$_@%QEzrkPe)T`ElX)cMre3rc5-HBHb^ycT5dL9V`6YpZfa0tV^T9~Qfp*%X--j0PIh%`Lo-
+BnWi4`TLwQ6sH&t~-P*zH8b6+<^cxP5>Oh-^~M{F=+Saw-bS4d=MYEoKNV_11&Q)p8+Vpvi_K`?D^V_0`?NlZdQGj3ROF*7qqZ8J
+A|OIT$}NLE^LVM$>_X>3YQPEKN1bz^lkdNf)#Vp3OZa!zG4Y)Df%NLO@XWH?M~XLVzDZZc0Ta7b27IC3<0c3)~YFg9XxXlXQRZb4
+{hZB%e@cz9+>Yg$uUT26XsaAh-7Z**61QZsK?OnNtVbyP-hZfa^#OD$zNLo{|qX-IlfSxPctPfS@vSxz!nWOy=dP+?JbNO>?wGha
+_ncu`4WIc$1pVL~-
+fXhV8%Lu)cNLu+|ZXJ<imc5Go;a$0gkGD3DkQgSwJNI_O&NH;<@b#6{XLRv>~HAs3iElgESH+Ob5SU6{KQZ`XGL}qbudSX~pYD+{
+_XHs=fS5<6fP)=t>NHj}tP;z5gZ(~_zLUn3OZAnOBbwy)%HZ4<Fcy($^Uqw+?N^nqeS3^-$QEO{9XJb!zY-VRsQ%r7CYDh9=G)p&
+bLqT6QL{dvuMR#{ecu_VmNj7p~Mru=aLTXr3GBR;6cW!Y+XhcwIS!6eCabH+OP(ws^QEpFnR$pyYP*rSnIdEimI7>EhMOSAtEjVd
+kYBpARZ+J*CLs4*4W@T)0aam16VtO(yWI-`vWNt)mO>ss}Rd+2kWMy+%Zb4K+SyX0vcUDwiNl<1rLToc<Zf!|tL`z><Mt65ubX7-
+hc{o%^cU5m^cTsRHOgC{yHZ*HSbVpQfSXweMZbeOEH8o2^MJ-
+8cPjgX5H8WFJL1J!UZbW5tW;r!PG+|0(R&zO4Z$>j{SVS~tSY&E4GdXx{VKXgFaX4s6Lt#oocWFmYR#tXMWN|@EZBICQNkvC=Lpf
+74MPpA|WOFx2azkx4cu8VsWk*y*Sx0qHMmIJ}P*gKROG|1<RXJ8OO;KxUM`>6^R%cX4cyoD8bZla9N>MgwS5;zfbwO=MZ*F5^bT>
+71N-$SdSu$lfb4ylERW@QuF*!?bN>wy4SxHlAM^9@-LRD~gMOAV&F*#vOFim1<LrhU+H9~1iZfP)1Fgam&F-
+&VqNOx*>ICN=MXIVyhUqMh>Za806QEGK}EkR6cZfsvRbWU((Q7}ehRAy~Ucr`U_Y)~{dEigoPZenM3Ye6|hcVTo?dPq@0W>Yn2ZF
+(^>R5(s}a%oIuVMj?ya&$~acXC5|Xl`zDY-CtCcr9f{YDra2bXsC}Y({Z2IYdz~Lt<JscuX^QS8`KpVKY@#Gc;dHdU!HPaW__Ga6
+wKrYglhzL`-
+N{EksUpb!|jpG*D4Zc`#E=LRo56F*ssxS6XppQDRbUPi{~!M|n_3XGwHqd15wic6L}cY;kx~b9qT$O*uAGXLM;XO?7WEI8$h2T4j
+1@PjgsbP&G?>a!W#JFj;I<cUnPcNI7nBMlwfDL}_ADWmt7nW>PJ2G;4WxWNbEYZ$eg8SZz@>Svf{$Gi^ducuY-pV=-
+w<HaBlLS6FIHY)wQtFlkpdcy&uHFlA42adBu#XH0cpGHXR_cvfsNY)3aWXfbnbVQpVBXn9v=L1=1oL}f5<EpJsVa!xZ=SYLEBcTr
+kuLNG~YVpw%}YBz04cQQy!ba+8*GA(XHMlmx-
+H)BajR#|sJGI>*RO;1rXFl$LkHfL2<HZ5>yZ!}qUM>%VHXK*!GOK~)Db#qE_N;6kkQ+G5rVNh>MG&E9bW?w~NW_4F_X=8PGX<<fZ
+ctKZVLo`h^PGnejYfeuyG+|<BG<teWN;6ePaCBKmSaCTmXJ$5UK~Z@vI8|eBLOD)nH%DwuN;WZ6S#DNDcvd%ILPTLiOD#)tVp3%-
+LNqN%QED?~ZZu~?L`!T{Z8SAeR84qmYD;e|IBz#%OH?f~T6bYcGe&YUY<N&(N=!p@UvP9ob2)lZP-sjwZFWX<b!S9uHFRH6QaM9G
+ZDBS^S#vN!Y*jXLMrLX`N=$JrV|7(lS3_1~c1mVSV@N`7aAIX>Q)qTVa!*(=ZedPoSvhetbu>^=UsNr1F*QL=GjC)uQgB3JW>alT
+N;XzkNmNL4F>x|#R&Gs5V`^V)SvN;wOL1p!aaB-oIBR)yO?P^6EpRz)Y;8A6LU&9~ZfQYrPeV(1P+3}2V`gedY)p1JSXEkjMQl}H
+c6c~hMp0}|V>V)EMN3pfGF4SHb3`y#LT7AqPB>$6P)>DmSWsz2HD^UtGG{GrV?tj{Q#m<zbaq)nSvf66bZ}2+OjvnBLNPW{G;=a<
+IbvrpVNhahS5#9&cy(WIF-
+~7Ib8BC2R%&@jazSNOL2@xuFk?}4Uuak|Lu^=cZY^tgM`cnuR76c>WKmN%S4mKBac603T6S7tRZVtRa$jgQXm>_4IBHC7S~YT5L~
+}}OcrZvsdSy^^Fk?__HD69-MmRKaXL40{MO0QvcTsFJR&z>ra5h$RHcm-MF;+@YSY=dlQ8Q(BRCX{;Wi)wFYDqX%GE_rONmwvLVK
+ihlc{DXmUrbIkR!>hiR(DumLS{%yctkL7T0%2zd2>!iQEoz1a#(d{HDz{VO?WtKZAUm%Yd20tLT^rULqTm>O?Y`qX)<qjSZHHNX<
+}A(Qf*>JICeKUX+<-2czRl7d1z^HP&rapcQs!{R84bdY(q3uV|p@8I5tRaL2PhXX-
+7~+cv(nud39rEHaT>6L`6e(R8x3FL`ZpPc566eYfDskQ%zb@XKHz6H#S;wIA(HoYhrLjOH*)kEonnhLT5`xdSh%!Lt{orZ%t`YVp
+wEJVq{HnQh7&fS2s>oMNwySF-
+}HiEjD3HFn3=qM^H8}I4v|~MQnIxH*ZKxPG>?vaCllmP)%`JRB&%dbYn_zaYJZoVrwl^Lr+6!N_1pyWK?=tO>07LV|Q&tVQ+6}RB
+?1!FnCL7WkW-8V=;O-
+OlWjMS9L*UXf{GiPi|*6O*S(#T6SteYIajmFiuQtYHC?XGfH@2ZFYG#Q%YD^a%yyPL3T`eM0rqVLpDcREjM8}Y;r9#PESK@WLGyw
+FlRDOYg2AHId5t;OJ!*`aaK%ALR42lS~YqwMQ<@mX-Rf?S~G7jYD7jtH*_&hYGF%fEirL7MNLy@O+jW&Z9z#(dU{DVRd6^{a#mtV
+M^R@mQZrL6a6@NUcrAE0Ic{h&PEl@baC2&IIci#TH!XKGGHGQsc5PN_YB+aBXft<6O=eMgVKZuRc{F%wc}q)6Q)y6UUsrZRNOX2K
+a#K}Ub#zT@F)=oJG-ESgX>w{cbb3l~Y*AB9Qg&5wYcO_1SZZ=>a7RQ(MMg+PQe{?dGiPQ+R&rG`WM52TayeISM|5X7cyUfNQZ!aL
+GfiJfFi|ryQ$|I3Z((vUb#`M|Q#mzpL1IHocUO3Ba57OhXl!a$d1*~gSYc>mIeJN9aduC1Z&z1yG*mcKPElfXF+)u>cWgIAN_tCB
+azkb_IWllTa${69c5qH=aA{+0LSJ`oXjxNDOj1QwSx7K!MJ;ScUvo=nWphV$Iae@4MRqxKS$aoFadK^LP-
+;?Tbw)^UaAiw$Vo_!}NJLpuVqrCGcwbacaBNI<c~LbjLtip6Y*aWgGB|W@Uol}gM|W*EZ)jC&VM{k_S8hRZGiq8jPG2-
+`bV@lbQb|O1K`}yAXL(_2X;MUMPdGDZF>X$IcVak7I8bO$P;FXCSZg^lK{HoHFkfqBUu#5FK`moTYE@EdFnKk4b5=@5Qg<|GLP$t
+$Us!o-G*MVpF;p#ROlwJ3L}52iR6|ZmWHW7YX<AD&V_IZpPit9DGGc00LT*lFEo4DQUv)-
+wI8IVHaa37LT6l45XjW@AXi#l5M|Dj#b7MtobZRkoWGyXmXH9fCaW^<$Q(|>;VoF&|Q8r{>Hg;@JF=0bBaAz=ed1i4fUo~krYH)B
+^dNMgnVKZb;c2i+hG%`0uN@`hFIWbUHS!-
+)eN<nu)QgLB6IX5zQaA9m%Za8ywPHQ)6V@Xy;Ekju_VMsP;ZDTZIVRC0uQBikDVR$xUVK`qjYhz9{cy?1UFnBRRc1UMcb7XmDMS6
+I1Yj8I=NOenRZbwcqS!zL1N>ON4ElN0JdNM>&c}8wZa$|L9bvadWVM|q0MssB}PHag{G-
+O#dc2j0<WK%~{Q(;C|WiwZ8On7&0Uo|yGY-VIvL`Y|4RWxjObw+JbIA(J#Hc>)!c12NkO-
+6Y_XGAq_OIdPaWn)o7Sz$&qFkfU!WoA=wO))feMoLCxUq@jxSaV@lFmQBDXL@XSOEgk+YH?>uacEUoLUB_?MOim8aB+8dL3eC8NJ
+vLeUrR$)Olf6RV|Q6%O)Yp#H8xE)HDfbhMs!MVL18vFVo)_#QZQC6GH6n9c1mwYR5e&waBFQ-Wp77faYk-gMrKG?Hfu3;MtDg=ZA
+>*sF+^;1Z)!<Fbw*=ZW=}C|Q)+W%LNYW>Wiw58ZC7J6a5Pp%QfpZ?LwQX(MQJrHUsy^-
+S2l80IW|XDW_4;ta%WaVH8E33UujxJdP8hPWH4%VYBx4bZ83OtUpYikG<I)fP)urfae7HLYF|fBbWlcfLU~AZLv(6UFnCN)a7kH0
+WJY0EcQ<xqWLY*xVlh)jVK;1gF++N8Rya#cRccT;RdjS#F<4n^V>D87Ei+bFZ7_N;I8t;;Nnv_4RY_1)b3rXOYi><MK}Aw%GA&wP
+X>L|(I4x{VM^;2pbu?soaAh}bH$!K1T4zK~Ei+{_HZW5{Y)eyPdP7oKMN2t0FmggIdN)mISy@LoWN0#SOL<s9H$_4)Gg)$VF=|am
+O=L7*NM<r=O+rOTVR27qPBmt8MNmRaHF|kgaa2P#F)~bHO>J{)OKEj@O=?AAa#&JxIYUWya&u`>Fi1;6SVJ^;LPkt2Mo>9RbV+J$
+I7@g+O;Ke=Xk}I~P)SB^VP{cBEopj0ZB%JrXJ1fmLUm_JXGvsiVKGZ`P((0nZ9#BLHgaKZbYEdeS5!n;GFL)%ayfKrI8snCL1ryj
+FmOh1XH7w4HezB`Oh;%|MKNtyP(pf3K~im1Ffwy#Ze~VTP(o@%MKDrPPfKrXSVBm6WpXuiH+E)UFlaY=Su{CJP+>$@UpH!VcWPK^
+PeEB@a7}b>QbT7?a%f{{EqO3kXfZNJG)!7IHF#M?N@_({ZAETHEmK%XMtW;yP;gCEFfBzgYjIUyc}se4RWVI=c4%5pP(x5;OjlN4
+R5?j)ZbNN$MqforXl^)7aza91bx|}eX-sxBbuwf|YBO4TM|w3{Ye7^|b9H5NNKR^ZPjW;tS~g-
+aWO6VvLSc1!XE9Alax`gSYe;xbL`6ALcUf3$H#JCUXKzPKMMOqXYhy`BGfqxIEowJxZ8&*EX<9{bNiAYbNK0%{aZY$JZ89w_Gg4P
+IOE^|TZevhIW^YenI8R7=OmR$RP*_!1WK~pQQE^H&ZEtaFQ*mufH+DHQbZk>_S2A~6cXdQYQ+IG;L}pAka7|xrElg%|MQeFwRxM;
+uL0VTzXf0TBMnq{zct~_eRW>kbGgf+HS9)f6WH2*mMm1$jXm&SqL`hL+Fh@8uVQWNqc|=-
+6ZbD=>bT&C(dPhY?ZbM~MO;>L?OIT(wK~ybfZeMd>XIN!PR5dkPT1{hmc0pxmVM;M-
+I9GIGW@J_{ZDLtuad>!bR7_`NLN`KgT0uuOFimoCa&2uhZa8gvbx~$WLozpRb}epIHgHE|QEpXVWkFGIR!2=VRCX;?axh0WPBTwY
+XfaJlXK6QCPjf{}LPBkEHg!rhG&65mV?u9Oa5qX+PB2<pZdg}KL~>(vLsB$GN-a!SRYgZqZD%=RcX~xuS5sCsbXZ1iF-
+c@hPH1Fzax+y&RBSS7Z$n>gMM-vgNkV30Pi$vYIB85yK{i@%buesMPkJ+JK{7;iQgb*>SamUZS#5JuPf1lyGD%cyY;ZF;ZdgW4cx
+YKPc0o8(P)}xKOH*=HW@S=oWkN<-b!bCwQ#C_kV^3#PY))8uNNqG#S1o5~Y;AcqaWz9mL~V3gL{nsREiGS9bT?TsNmN&CZg@#gO-
+y7%VK#7iW-~BrQY~dxayD9aL}qerUs^(DLTy-bR&Qr&L@+~6Uu{z~Gcs0YOgMRMa#KcZI8s?hGjwuJO;;^MLUMOjS$0=#bZ%I1Sx
+8oHLP>9NNl;-{Ur$ACd2dQpaxHl|Qde+CSxQY}LwQJdUukJ%QZ`UQGHPgdM^IBYUve-tR54RoQ(;U?Mp;^GHf3o-
+YFJlGZc%SdNi{`OGh$(LVPSB3W=CUbXfZQNab`7bMOHRibY*fmLTFk^T61Y;PF6%uPd77iZ(2-
+qGfH1XLuF}Mb8S>(XHPLzL~3qPSYl*0G&5B&Qf5<nT6a%XY&14)O>Z)CcS$WzWkyb4IX7Q#WMW@uaau-jYiwarcS~k)Gfy{VH9=2
+WXKG7BayE4{c{o#6b3<rOUsFP6YjjjMac6UDM0qzhW=TP3Z)|mCFk)y(T6t<TICL^}N?&1eOlfaQLo{tgUurUIP)uz^MpAfJa%pB
+YN=q_xXEk+aR5>knG+I|~d3SV7G<sK2PF68aXl8L$R#sFoVPtl5VtGt0HB(DwL1$8PQbj>BXhAJOI5c=@QC4CtWKM5$P*F2uIBR)
+VL`+I^V=_{3bVNj1WKc&+SVeS9ZdzA4Ye-
+^BUukK2HDNS3F?m!(adJj+IYBW?VNY{UZ%k`rZB|w{O+;lzdPP=QXER56IWj|5VM}jrad&e#HexMlc4KT`HAZe!Sx{MUS2%Q5G*v
+=Ybb5D1MOs#MWpz(OaA`DBYGHCYdQVJcZ&^V@O-
+VC!Oh!3uL05M%LNiHNR%}RSV@Oa^Fkd%fQ$lJ@Qg=pmOlUY*VP<zhOloOaVr)!MEoww?QZP_KM@v*}cr-X;G+}62bXH6>QBO-
+_Z%=kOOL1>cc2sv&LP9xTcuO}=Vq!x@cP(vIRc3WFMqy%cHd=OXV{9{dN@-YaUsF&*Uvxq-Rzfs(Qd2Q?aY95`GI(k<UwT(*bZBN
+*Gg41eH)?S>Zg@gibYEY0WKuO{WOqk$b8<2=PiIL@a$;w0bWBNiL`83BH84R|F=aO}Y%wrRac+1@cWrHXRZTcEQCfCEI7M@JSZ8N
+xVR2+<X+~#BGg)qHb!=^LNk&*!cV9MHVR%MzT6Zx_YI9a~b1h3>PC;5sQ8R5zbZ=`)cR6TcMN>I!SZi!$LNPIPH)(4|LPc|MQZQ*
+}Yhp!sc2zMlQ#V;nFhhApQZ#6IPf;>WY;sp*H*jQEX;e2uW?4;8c4kXvc55*)R7_)TbV+47Lo-
+5iba`r8N@;Flc~NFeGH6y&VNrBrI5$jZY+qJrbyzVlZFW>)OhaR9Q%6WsXl!(9cUot6LvTkoQ$lTTSYt+0ZALPAP)c<zNqI$cX+|
++-
+YkE{gF*ZR}XE%B?Y&kPRZ%8wEV{&6?Z*F>QQ#f%&X?aymdUaMuI96FXc4Amhc5!A*b4ztcNlkcEOhIclYGZ3zVM#(~Pc~{%MnrdE
+XJScpa7B4CM>S({cynWQXihL>N@7JaY)VLIcxg>-
+UwT7sLp5t{bW=l0GFM_aL2*Q1adKlrR%Ag#RY6K=NoQn7Lv3|hOhI#aaYr(9GInD^Y;<jUGiX^uQDHV=S6F6IadS~?HZ)N&F?wrx
+OGh+KH#uQNL{v63N^LhtV^UFCGh<6IUs!8MXIF7kXiZIVZEiPFS3*QbWl~yAM{z_+bTdzEZ&ox>N<(r-
+FlTIGQ+iEfS~oN~QcXp8G;Cr-Z7^6ZL~}PxQFBHxFkwVkGGj<=cvn|(L_<k&X*P3hICgYRY*~0;HEc*&R!MqoNkcbRWNcYfF-lZY
+LNhsMEpcdhWkGr|b!<X!Z8LFAF>6Cab7D3%ad~-
+lGjmr;PgPQ7R(fMLa8pb*G+{<DaAHh%WqNO8T5mUJT2pXHS8!`cLQ!mIOJrzAL^(l7XJTYDPi{g{HEu_DWqNFSLQXhvRW)N}W^Pw
+XI8=F0LRmp#QF2OCEp=~HQ9^2XVqZjISW0qiazry>T1_!uNn%HEZemSAYGOueaduI5bZSdaO)_74M0Z6oXg6{)ZZcC#Hep|CP)=)
+iH#S9MLQYRiXl_<@PFHqcIAk+(ay2w@OiolXM0q(lH83<oL^C%nPkKRPFidx1Lr{5Ub2edXR5mwEV|8P8L`*GJFj`bWPjE|CG-
+7&TP(xW_M`<}wN=|k`Z*)&$NoZzRZgVm>M?peiPD3zqcX?!GN^osRZ8B44cTG@Jabq!9S!OVEUsz>AOifQmb5UYfS5#y{cUEptYH
+(6@N=a)iSW9eEPc%YQXG}LxVn;P>c}`6^EqXarT53~KX;wE+HE=jzEq6IqLRoKPUs-l-
+P*8X@K~Z9KV_{M<HD+i`Epl>hXgPCvGH^s}Mo>9SUo&!IS4(SUI8shwV{%q&dP{LsK~{D*R%vBtM|4$nNn~a;QdDy?W@U0TVKZn@
+Wi(YwVohIlP<Ky4dRb^tLO4!QMp80zWLQfzF)(RqVPRTCEp=Eha#J@nOK>n!c6U=|Usg;+VO3C6Nl{04Gh=B+HE?lSbWdnPLQHo>
+R6#RVHAi!FGjBI|T53mTSx8rFS#N7mZ%u1cRcdZ9UrTyVGC@gCI7&7#NmN%dY;ST?Sx;?fb9FaMcw<9Nb$3K<axiLfWn?)`WivQ6
+GedTBF;rG$MrSfwdUr`Mcy4q#PBCRNPi$XnS4}oZRcS{=a8^@6L~t}Qb$4fHNoGw+UolBaT46y{Hh6JyL{oWkY*t24cuq@SGf;AQ
+Lrp?oYDju5OEg4FMpIu%NH}sWXjC#$Gk9!kS86wJRc&HfEq8BfO-
+M;@W_UqiOK(MFZF5Xab8<{+NmfpJFjZw(IX7!xOG`&rR9JR*Fi3Y!Fl0qaYi%%gZ)k8)Z%#5}G(>h^L|J)ucy=vHZd7tuPFG4TGg
+CEKa#&JrSWQz)Fm7ZpcS1HebyQ(TL3vA9a5h<FO-
+)y5Q*CumR(W=2WJ`B7XI5rbNo6x_Rzgj7MJ+8$O*KV9bVOQYT4h3EG<Ps@YF0#IYh`(1Ff?>kS5`GiVm4n=L^DESc40?CX;(8iWN
+Bwda(PN+XjW@OQfNnJc1lTgX=qMvXi9KIYEm?DabGPoNn%BBLQrfrM@B7Gb9HlcYcfwsP%v3nHa0h8VN7RJY(Z^VZ(4L@cR^`VL~
+nLhaCuQkMptx1aZOQ4Mn-6GM^r&lP;f9dH)KY4LN_^Xa6)TGMrc(*cxX~bQ({srYItUHQ%7x1QA|}&M{RU+M^<i3GBZ+IS9n8lY-
+CI`XJ=}9MMgzJSW;^^XLn(7GIvsRMoKv`R9S6MRY^f~ZE0ahaz{c$X>?^-
+MPGG7L2YJiEiE!{PI)seWmYwCdNxWjH&{<KX>~VKaW-~#P%><3PfbQNGIw%fH&IVnYiD;%MMhy|F=TXRWJ6X%O-
+OHHVpD5WPgqnzd2=&(G(&SsT4hILcr<cKbV5fmFiJ@`cuX=>RycPuS~+ZVQFUiebT?&IZ8=9sO;k;IXK^%1Lvv+JFnL2{WK=~tct
+$jFX=p@tZ7o4|XhcV8Vn%gFICe>6F?wo4Qdw$rdPGfkQC4b4QerY#b}&$LK}L8qF>7K>QDQAhNp?j`M@?TzWOg@BL^L!?IAk?dGc
+$TfPB=4RP*_+>N_B2iVK7u-Z8ddbQ*tsmctJNUNJwZ?HFRQ1Ut)DmR9JXWZB;WuWk@hJG-EhWZEbf)RYgKZYF2VJNMT<#Z+B~TUq
+);#QZQd%Fg90IIcI2SOh$E2G*4nSFmf|>T1s<abx1aHUui;gZAMUbFi=W&Wn^h<H*I<{S4c8!S7mH-LNrHpM@dmgYcx4ZSw~+jM_
+Dsdbwy@$MMP3qI5$sCbTUbEG)HDoOIk&5IXPu8IeBeXMmTa|Omb#bGh;JXZAVLANNHkqZe>q-O-
+p)4S4TKRN;z3}dU<hJbz);;c~fReR6<fpQCDbZMq+7sXn1vbQf5MKZ%kA)d0$#>Yg%)2XJ<BeK}&69YE(vRQeQMlYEortS7l39WM
+g4gYHcwyWNTkaSz}^EG*@3RRBd=_Ek<TgaZX=DLs?}qd3r)pS#MKMRaR1CSXV<iO*l$eZ*)y(aA!&~SXNGFSxi-OVN`TlGi_sMNn
+dzPSygLfRYfsGMNl_2P&RErdShWnHdstKW;JsyM^|)Hb$V2GW=v;rP(njPEpSmSR#7lVHCAs#Z&Wukbu&d!M0jaxHZ^5WZBA%bXm
+>YlGgoLWL_=dUOH^rPF>GOXdNEgZG-
+5b$Lrh<HN>)T@P)crAdMz_(W_nL?Nk>{WFmzKhSXFLNXJ1fGH+E%BH8MkJc}P)qYIIdcO>I{=ZB|WcG%YhzT6aV(L~dkFIW}5Fbx
+dbLctUVaNKZ#+P;xV8acp`{Wl%|SNi;Q9Y%pqhGBQ+kElFxKSW;&(G%-_VHfA|iP)k-
+tV>e`VLRM8;b7@XBXjC(Jd3jGkK}|$rPd7$bV`@=kS9EMxZed|DWoJD-
 """
 
-PROVIDERS = {
-    "openai": ("OpenAI", "https://api.openai.com/v1"),
-    "openrouter": ("OpenRouter", "https://openrouter.ai/api/v1"),
-    "groq": ("Groq", "https://api.groq.com/openai/v1"),
-    "deepseek": ("DeepSeek", "https://api.deepseek.com"),
-    "together": ("Together AI", "https://api.together.xyz/v1"),
-    "gemini": (
-        "Google Gemini",
-        "https://generativelanguage.googleapis.com/v1beta/openai",
-    ),
-    "pirouter": ("PiRouter", "https://api.pirouter.ai/v1"),
-    "100milionseek": ("100milionseek", "https://100milionseek.top/v1"),
-    "custom": ("سایت دیگر (سفارشی)", ""),
-}
 
-MODE_TITLES = {
-    "write": "💻 نوشتن کد",
-    "debug": "🐞 تست و رفع باگ",
-    "chat": "💬 چت کدنویسی",
-    "file": "📎 تحلیل فایل",
-}
-
-MODE_INSTRUCTIONS = {
-    "write": "درخواست کاربر را به کد کامل و آماده اجرا تبدیل کن.",
-    "debug": (
-        "کد کاربر را دقیق بررسی کن. باگ‌ها و علت هرکدام را کوتاه بگو، "
-        "سپس نسخه کامل اصلاح‌شده کد را داخل بلوک کد بده."
-    ),
-    "chat": "به سؤال کدنویسی کاربر پاسخ بده و اگر لازم بود مثال کد کامل بده.",
-    "file": "فایل ارسالی کاربر را تحلیل کن؛ اگر کد است باگ‌هایش را پیدا و نسخه اصلاح‌شده بده.",
-}
-
-
-# ============================================================
-# دیتابیس (مدل‌ها، حافظه گفتگو و آمار) - خودکار ساخته می‌شود
-# ============================================================
-# ============================================================
-# رمزنگاری کلیدهای API در دیتابیس
-# کلید رمزنگاری: متغیر محیطی SECRET_KEY یا فایل .logix_secret کنار دیتابیس
-# ============================================================
-SECRET_KEY_PATH = BASE_DIR / ".logix_secret"
-_fernet: Fernet | None = None
-_decrypt_warned = False
-
-
-def _derived_fernet() -> Fernet:
-    """کلید رمزنگاری پایدار از توکن ربات ساخته می‌شود.
-
-    این‌طوری اگر فایل .logix_secret حذف یا هاست عوض شود، کلیدهای API
-    باز هم خوانده می‌شوند و مدل‌ها الکی خطا نمی‌دهند.
-    """
-    material = f"logix-ai:{BOT_TOKEN}:{ADMIN_ID}".encode()
-    key = base64.urlsafe_b64encode(hashlib.sha256(material).digest())
-    return Fernet(key)
-
-
-def _legacy_fernets() -> list[Fernet]:
-    """کلیدهای قدیمی (SECRET_KEY یا فایل .logix_secret) برای خواندن کلیدهای قبلی."""
-    global _fernet
-    if _fernet is not None:
-        return [_fernet]
-    candidates: list[bytes] = []
-    env_key = os.getenv("SECRET_KEY", "").strip()
-    if env_key:
-        candidates.append(
-            base64.urlsafe_b64encode(hashlib.sha256(env_key.encode()).digest())
-        )
-    for path in {
-        SECRET_KEY_PATH,
-        Path(DB_PATH).resolve().parent / ".logix_secret",
-        Path.cwd() / ".logix_secret",
-    }:
-        try:
-            if path.exists():
-                candidates.append(path.read_bytes().strip())
-        except OSError:
-            pass
-    fernets = []
-    for key in candidates:
-        try:
-            fernets.append(Fernet(key))
-        except (ValueError, TypeError):
-            continue
-    if fernets:
-        _fernet = fernets[0]
-    return fernets
-
-
-def encrypt_secret(value: str) -> str:
-    if not value or value.startswith("enc:v2:"):
-        return value
-    if value.startswith("enc:v1:"):
-        plain = decrypt_secret(value)
-        if not plain:
-            return value
-        value = plain
-    return "enc:v2:" + _derived_fernet().encrypt(value.encode()).decode()
-
-
-def decrypt_secret(value: str) -> str:
-    global _decrypt_warned
-    if not value:
-        return ""
-    if value.startswith("enc:v2:"):
-        try:
-            return _derived_fernet().decrypt(value[7:].encode()).decode()
-        except (InvalidToken, ValueError):
-            pass
-    elif value.startswith("enc:v1:"):
-        for fernet in _legacy_fernets():
-            try:
-                return fernet.decrypt(value[7:].encode()).decode()
-            except (InvalidToken, ValueError):
-                continue
-    else:
-        return value
-    if not _decrypt_warned:
-        _decrypt_warned = True
-        logger.warning(
-            "کلید API یک مدل خوانده نشد؛ از پنل مدیریت، ویرایش مدل، "
-            "کلید آن مدل را دوباره وارد کن."
-        )
-    return ""
-
-
-def db() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, timeout=10)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout = 5000")
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
-
-
-def init_db() -> None:
-    with db() as conn:
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-        except sqlite3.Error:
-            pass
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS models (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                provider TEXT NOT NULL,
-                base_url TEXT NOT NULL,
-                api_key TEXT NOT NULL,
-                model_id TEXT NOT NULL,
-                temperature REAL NOT NULL DEFAULT 0.3,
-                max_tokens INTEGER NOT NULL DEFAULT 8192,
-                is_active INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                role TEXT NOT NULL,
-                content TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS answer_cache (
-                cache_key TEXT PRIMARY KEY,
-                answer TEXT NOT NULL,
-                created_at REAL NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS settings (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS projects (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                title TEXT NOT NULL,
-                mode TEXT NOT NULL,
-                prompt TEXT NOT NULL,
-                answer TEXT NOT NULL,
-                files_json TEXT NOT NULL,
-                test_report TEXT NOT NULL DEFAULT '',
-                model_name TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS memories (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                text TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS reminders (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                text TEXT NOT NULL,
-                remind_at REAL NOT NULL,
-                done INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS usage_log (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                model_db_id INTEGER,
-                model_name TEXT NOT NULL DEFAULT '',
-                model_code TEXT NOT NULL DEFAULT '',
-                provider TEXT NOT NULL DEFAULT '',
-                kind TEXT NOT NULL DEFAULT 'chat',
-                success INTEGER NOT NULL DEFAULT 1,
-                prompt_tokens INTEGER NOT NULL DEFAULT 0,
-                completion_tokens INTEGER NOT NULL DEFAULT 0,
-                total_tokens INTEGER NOT NULL DEFAULT 0,
-                duration_ms INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL
-            );
-            """
-        )
-        # ارتقای دیتابیس‌های قبلی: ستون‌های نسخه‌بندی پروژه
-        columns = {row[1] for row in conn.execute("PRAGMA table_info(projects)")}
-        if "parent_id" not in columns:
-            conn.execute("ALTER TABLE projects ADD COLUMN parent_id INTEGER")
-        if "version" not in columns:
-            conn.execute(
-                "ALTER TABLE projects ADD COLUMN version INTEGER NOT NULL DEFAULT 1"
-            )
-        model_columns = {row[1] for row in conn.execute("PRAGMA table_info(models)")}
-        if "temperature" not in model_columns:
-            conn.execute(
-                "ALTER TABLE models ADD COLUMN temperature REAL NOT NULL DEFAULT 0.3"
-            )
-        if "max_tokens" not in model_columns:
-            conn.execute(
-                "ALTER TABLE models ADD COLUMN max_tokens INTEGER NOT NULL DEFAULT 8192"
-            )
-        # کلیدهای API به قالب پایدار جدید منتقل می‌شوند تا با حذف فایل
-        # .logix_secret یا جابه‌جایی هاست، مدل‌ها از کار نیفتند.
-        broken_keys = 0
-        for row in conn.execute("SELECT id, api_key FROM models").fetchall():
-            stored = row[1] or ""
-            if stored.startswith("enc:v2:"):
-                continue
-            plain = decrypt_secret(stored)
-            if plain:
-                conn.execute(
-                    "UPDATE models SET api_key = ? WHERE id = ?",
-                    (encrypt_secret(plain), row[0]),
-                )
-            elif stored:
-                broken_keys += 1
-        if broken_keys:
-            logger.warning(
-                "کلید API تعداد %s مدل خوانده نمی‌شود؛ از پنل مدیریت، "
-                "ویرایش مدل، کلید آن‌ها را دوباره وارد کن.",
-                broken_keys,
-            )
-    try:
-        Path(DB_PATH).chmod(0o600)
-    except OSError:
-        pass
-
-
-def _model_dict(row) -> dict | None:
-    if row is None:
-        return None
-    model = dict(row)
-    model["api_key"] = decrypt_secret(model.get("api_key") or "")
-    return model
-
-
-def list_models() -> list[dict]:
-    with db() as conn:
-        rows = conn.execute("SELECT * FROM models ORDER BY id").fetchall()
-    return [_model_dict(row) for row in rows]
-
-
-def get_model(model_id: int) -> dict | None:
-    with db() as conn:
-        row = conn.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone()
-    return _model_dict(row)
-
-
-def active_model() -> dict | None:
-    with db() as conn:
-        row = conn.execute(
-            "SELECT * FROM models WHERE is_active = 1 ORDER BY id LIMIT 1"
-        ).fetchone()
-        if row is None:
-            row = conn.execute("SELECT * FROM models ORDER BY id LIMIT 1").fetchone()
-    return _model_dict(row)
-
-
-def model_order() -> list[dict]:
-    """ترتیب تلاش مدل‌ها: اول مدل فعال، بعد بقیه (برای جایگزین خودکار)."""
-    models = list_models()
-    return sorted(models, key=lambda m: (0 if m["is_active"] else 1, m["id"]))
-
-
-def add_model(
-    name: str, provider: str, base_url: str, api_key: str, model_id: str
-) -> int:
-    with db() as conn:
-        count = conn.execute("SELECT COUNT(*) FROM models").fetchone()[0]
-        cur = conn.execute(
-            "INSERT INTO models (name, provider, base_url, api_key, model_id, is_active, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                name,
-                provider,
-                base_url,
-                encrypt_secret(api_key),
-                model_id,
-                1 if count == 0 else 0,
-                datetime.now().strftime("%Y-%m-%d %H:%M"),
-            ),
-        )
-        return int(cur.lastrowid)
-
-
-EDITABLE_MODEL_FIELDS = {
-    "name",
-    "provider",
-    "base_url",
-    "api_key",
-    "model_id",
-    "temperature",
-    "max_tokens",
-}
-
-
-def update_model_field(model_id: int, field: str, value) -> None:
-    """یک مشخصه مدل را ویرایش می‌کند؛ کلید API رمزنگاری‌شده ذخیره می‌شود."""
-    if field not in EDITABLE_MODEL_FIELDS:
-        raise ValueError(f"فیلد نامعتبر: {field}")
-    stored = encrypt_secret(value) if field == "api_key" else value
-    with db() as conn:
-        conn.execute(f"UPDATE models SET {field} = ? WHERE id = ?", (stored, model_id))
-
-
-def parse_number_text(text: str) -> str:
-    """عدد فارسی/عربی و جداکننده‌ها را به قالب انگلیسی تبدیل می‌کند."""
-    table = str.maketrans(
-        "۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩",
-        "01234567890123456789",
-        "،٬",
-    )
-    return (
-        text.strip()
-        .translate(table)
-        .replace("٫", ".")
-        .replace(",", "")
-        .replace(" ", "")
-    )
-
-
-def model_temperature(model) -> float:
-    try:
-        return min(max(float(model.get("temperature", 0.3)), 0.0), 2.0)
-    except (TypeError, ValueError):
-        return 0.3
-
-
-def model_max_tokens(model, override: int | None = None) -> int:
-    if override:
-        return int(override)
-    try:
-        return min(max(int(model.get("max_tokens") or 8192), 256), 65536)
-    except (TypeError, ValueError):
-        return 8192
-
-
-def activate_model(model_id: int) -> None:
-    with db() as conn:
-        conn.execute("UPDATE models SET is_active = 0")
-        conn.execute("UPDATE models SET is_active = 1 WHERE id = ?", (model_id,))
-
-
-def delete_model(model_id: int) -> None:
-    with db() as conn:
-        was_active = conn.execute(
-            "SELECT is_active FROM models WHERE id = ?", (model_id,)
-        ).fetchone()
-        conn.execute("DELETE FROM models WHERE id = ?", (model_id,))
-        if was_active and was_active[0]:
-            nxt = conn.execute("SELECT id FROM models ORDER BY id LIMIT 1").fetchone()
-            if nxt:
-                conn.execute("UPDATE models SET is_active = 1 WHERE id = ?", (nxt[0],))
-
-
-def save_history(user_id: int, role: str, content: str) -> None:
-    with db() as conn:
-        conn.execute(
-            "INSERT INTO history (user_id, role, content, created_at) VALUES (?, ?, ?, ?)",
-            (user_id, role, content[:8000], datetime.now().strftime("%Y-%m-%d %H:%M")),
-        )
-        conn.execute(
-            "DELETE FROM history WHERE user_id = ? AND id NOT IN "
-            "(SELECT id FROM history WHERE user_id = ? ORDER BY id DESC LIMIT 30)",
-            (user_id, user_id),
-        )
-
-
-def load_history(user_id: int, limit: int = 8) -> list[dict]:
-    with db() as conn:
-        rows = conn.execute(
-            "SELECT role, content FROM history WHERE user_id = ? ORDER BY id DESC LIMIT ?",
-            (user_id, limit),
-        ).fetchall()
-    return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
-
-
-def clear_history(user_id: int) -> None:
-    with db() as conn:
-        conn.execute("DELETE FROM history WHERE user_id = ?", (user_id,))
-
-
-def bump_stat(key: str) -> int:
-    with db() as conn:
-        row = conn.execute(
-            "SELECT value FROM settings WHERE key = ?", (key,)
-        ).fetchone()
-        value = int(row[0]) + 1 if row else 1
-        conn.execute(
-            "INSERT INTO settings (key, value) VALUES (?, ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (key, str(value)),
-        )
-        return value
-
-
-def get_stat(key: str) -> int:
-    with db() as conn:
-        row = conn.execute(
-            "SELECT value FROM settings WHERE key = ?", (key,)
-        ).fetchone()
-        return int(row[0]) if row else 0
-
-
-def set_setting(key: str, value: str) -> None:
-    with db() as conn:
-        conn.execute(
-            "INSERT INTO settings (key, value) VALUES (?, ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (key, value),
-        )
-
-
-def get_setting(key: str) -> str:
-    with db() as conn:
-        row = conn.execute(
-            "SELECT value FROM settings WHERE key = ?", (key,)
-        ).fetchone()
-        return row[0] if row else ""
-
-
-def make_backup_bytes() -> bytes:
-    """بکاپ سالم از دیتابیس (مدل‌ها، پروژه‌ها، آمار) به صورت فایل."""
-    init_db()
-    with tempfile.NamedTemporaryFile(
-        prefix="logix_backup_", suffix=".db", delete=False
-    ) as tmp:
-        pass
-    try:
-        source = sqlite3.connect(DB_PATH)
-        dest = sqlite3.connect(tmp.name)
-        with dest:
-            source.backup(dest)
-        dest.close()
-        source.close()
-        data = Path(tmp.name).read_bytes()
-    finally:
-        Path(tmp.name).unlink(missing_ok=True)
-    set_setting("last_backup", datetime.now().strftime("%Y-%m-%d %H:%M"))
-    return data
-
-
-def restore_database(data: bytes) -> tuple[bool, str]:
-    """بازگردانی دیتابیس از فایل بکاپ، با بررسی سلامت فایل قبل از جایگزینی."""
-    if not data.startswith(b"SQLite format 3"):
-        return False, "این فایل دیتابیس معتبر نیست."
-    with tempfile.NamedTemporaryFile(
-        prefix="logix_restore_", suffix=".db", delete=False
-    ) as tmp:
-        tmp.write(data)
-    try:
-        check = sqlite3.connect(f"file:{tmp.name}?mode=ro", uri=True)
-        integrity = check.execute("PRAGMA integrity_check").fetchone()[0]
-        tables = {
-            row[0]
-            for row in check.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table'"
-            )
-        }
-        check.close()
-        if integrity != "ok" or not {"models", "settings"} <= tables:
-            return False, "فایل بکاپ سالم نیست یا دیتابیس LOGIX AI نیست."
-        # نسخه فعلی برای اطمینان کنار گذاشته می‌شود
-        if Path(DB_PATH).exists():
-            shutil.copyfile(DB_PATH, str(DB_PATH) + ".bak")
-        for suffix in ("-wal", "-shm"):
-            Path(str(DB_PATH) + suffix).unlink(missing_ok=True)
-        staged = Path(str(DB_PATH) + ".restore-tmp")
-        staged.write_bytes(data)
-        os.replace(staged, DB_PATH)
-        init_db()
-        return True, "دیتابیس با موفقیت بازگردانی شد؛ مدل‌ها و پروژه‌های بکاپ برگشتند."
-    except (sqlite3.Error, OSError) as exc:
-        return False, f"بازگردانی ناموفق بود: {exc}"
-    finally:
-        Path(tmp.name).unlink(missing_ok=True)
-
-
-# ============================================================
-# پروژه‌های ذخیره‌شده (هر پاسخ دارای کد خودکار ذخیره می‌شود)
-# ============================================================
-def make_project_title(prompt: str, mode: str = "") -> str:
-    for line in (prompt or "").splitlines():
-        title = re.sub(r"^[#>*\-\s]+", "", line).strip()
-        if len(title) >= 4:
-            return title[:55] + ("…" if len(title) > 55 else "")
-    return MODE_TITLES.get(mode, "پروژه بدون نام")
-
-
-def project_root_id(project) -> int:
-    try:
-        return int(project["parent_id"] or project["id"])
-    except (KeyError, IndexError, TypeError, ValueError):
-        return int(project["id"])
-
-
-def save_project(
-    title: str,
-    mode: str,
-    prompt: str,
-    answer: str,
-    files: list[dict],
-    test_report: str,
-    model_name: str,
-    parent_id: int | None = None,
-) -> int | None:
-    if not files:
-        return None
-    with db() as conn:
-        root_id, version = None, 1
-        if parent_id:
-            parent = conn.execute(
-                "SELECT * FROM projects WHERE id = ?", (parent_id,)
-            ).fetchone()
-            if parent:
-                root_id = parent["parent_id"] or parent["id"]
-                row = conn.execute(
-                    "SELECT COALESCE(MAX(version), 1) FROM projects"
-                    " WHERE id = ? OR parent_id = ?",
-                    (root_id, root_id),
-                ).fetchone()
-                version = int(row[0]) + 1
-        cur = conn.execute(
-            "INSERT INTO projects (title, mode, prompt, answer, files_json,"
-            " test_report, model_name, created_at, parent_id, version)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                title,
-                mode,
-                prompt[:4000],
-                answer[:60000],
-                json.dumps(files, ensure_ascii=False),
-                test_report[:8000],
-                model_name,
-                datetime.now().strftime("%Y-%m-%d %H:%M"),
-                root_id,
-                version,
-            ),
-        )
-        return int(cur.lastrowid)
-
-
-def list_projects(limit: int = 15) -> list[sqlite3.Row]:
-    """فقط پروژه‌های اصلی (نه نسخه‌ها) همراه تعداد و آخرین نسخه هرکدام."""
-    with db() as conn:
-        return conn.execute(
-            "SELECT p.*, "
-            " (SELECT COUNT(*) FROM projects v WHERE v.id = p.id OR v.parent_id = p.id)"
-            "   AS versions_count, "
-            " (SELECT COALESCE(MAX(version), 1) FROM projects v"
-            "   WHERE v.id = p.id OR v.parent_id = p.id) AS latest_version, "
-            " (SELECT id FROM projects v WHERE v.id = p.id OR v.parent_id = p.id"
-            "   ORDER BY version DESC, id DESC LIMIT 1) AS latest_id "
-            "FROM projects p WHERE p.parent_id IS NULL "
-            "ORDER BY p.id DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-
-
-def get_project(project_id: int) -> sqlite3.Row | None:
-    with db() as conn:
-        return conn.execute(
-            "SELECT * FROM projects WHERE id = ?", (project_id,)
-        ).fetchone()
-
-
-def project_versions(root_id: int) -> list[sqlite3.Row]:
-    with db() as conn:
-        return conn.execute(
-            "SELECT * FROM projects WHERE id = ? OR parent_id = ? ORDER BY version, id",
-            (root_id, root_id),
-        ).fetchall()
-
-
-def delete_project(project_id: int) -> None:
-    """حذف پروژه اصلی همه نسخه‌هایش را هم حذف می‌کند؛ نسخه تکی فقط خودش."""
-    with db() as conn:
-        row = conn.execute(
-            "SELECT parent_id FROM projects WHERE id = ?", (project_id,)
-        ).fetchone()
-        if row and row[0] is None:
-            conn.execute(
-                "DELETE FROM projects WHERE id = ? OR parent_id = ?",
-                (project_id, project_id),
-            )
-        else:
-            conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
-
-
-def project_files(project) -> list[dict]:
-    try:
-        files = json.loads(project["files_json"] or "[]")
-        return files if isinstance(files, list) else []
-    except (ValueError, TypeError):
-        return []
-
-
-def make_project_zip(project) -> bytes:
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
-        for item in project_files(project):
-            zf.writestr(item.get("filename") or "code.txt", item.get("code") or "")
-        zf.writestr("_logix/درخواست.txt", project["prompt"] or "")
-        zf.writestr("_logix/توضیحات.txt", project["answer"] or "")
-        if project["test_report"]:
-            zf.writestr("_logix/گزارش-تست.txt", project["test_report"])
-    return buffer.getvalue()
-
-
-# ============================================================
-# آمار مصرف مدل‌ها (تعداد درخواست و توکن هر مدل)
-# ============================================================
-def _safe_int(value) -> int:
-    try:
-        return int(float(value))
-    except (TypeError, ValueError, OverflowError):
-        return 0
-
-
-def parse_usage(data: dict) -> dict:
-    usage = (data or {}).get("usage") or {}
-    if not isinstance(usage, dict):
-        usage = {}
-    prompt_tokens = _safe_int(usage.get("prompt_tokens") or usage.get("input_tokens"))
-    completion_tokens = _safe_int(
-        usage.get("completion_tokens") or usage.get("output_tokens")
-    )
-    total_tokens = _safe_int(usage.get("total_tokens")) or (
-        prompt_tokens + completion_tokens
-    )
-    return {
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "total_tokens": total_tokens,
-    }
-
-
-def record_usage(
-    model, kind: str, success: bool, usage: dict | None = None, duration_ms: int = 0
-) -> None:
-    try:
-        usage = usage or {}
-        model_db_id = model.get("id")
-        with db() as conn:
-            conn.execute(
-                "INSERT INTO usage_log (model_db_id, model_name, model_code,"
-                " provider, kind, success, prompt_tokens, completion_tokens,"
-                " total_tokens, duration_ms, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    model_db_id,
-                    model["name"] or "",
-                    model["model_id"] or "",
-                    model["provider"] or "",
-                    kind,
-                    1 if success else 0,
-                    int(usage.get("prompt_tokens") or 0),
-                    int(usage.get("completion_tokens") or 0),
-                    int(usage.get("total_tokens") or 0),
-                    int(duration_ms),
-                    datetime.now().strftime("%Y-%m-%d %H:%M"),
-                ),
-            )
-    except Exception:
-        logger.exception("ثبت آمار مصرف ناموفق بود")
-
-
-def usage_summary() -> dict:
-    today = datetime.now().strftime("%Y-%m-%d")
-    with db() as conn:
-        total = conn.execute(
-            "SELECT COUNT(*) AS req, COALESCE(SUM(success),0) AS ok,"
-            " COALESCE(SUM(total_tokens),0) AS tokens,"
-            " COALESCE(SUM(prompt_tokens),0) AS pt,"
-            " COALESCE(SUM(completion_tokens),0) AS ct,"
-            " COALESCE(AVG(duration_ms),0) AS avg_ms FROM usage_log"
-        ).fetchone()
-        today_row = conn.execute(
-            "SELECT COUNT(*) AS req, COALESCE(SUM(success),0) AS ok,"
-            " COALESCE(SUM(total_tokens),0) AS tokens"
-            " FROM usage_log WHERE created_at LIKE ?",
-            (today + "%",),
-        ).fetchone()
-        per_model = conn.execute(
-            "SELECT model_name, model_code, COUNT(*) AS req,"
-            " COALESCE(SUM(success),0) AS ok,"
-            " COALESCE(SUM(total_tokens),0) AS tokens,"
-            " COALESCE(SUM(prompt_tokens),0) AS pt,"
-            " COALESCE(SUM(completion_tokens),0) AS ct,"
-            " MAX(created_at) AS last_used FROM usage_log"
-            " WHERE EXISTS (SELECT 1 FROM models"
-            " WHERE models.name = usage_log.model_name"
-            " AND models.model_id = usage_log.model_code)"
-            " GROUP BY model_name, model_code ORDER BY tokens DESC, req DESC"
-        ).fetchall()
-    return {"total": total, "today": today_row, "per_model": per_model}
-
-
-def model_usage(model) -> sqlite3.Row:
-    with db() as conn:
-        return conn.execute(
-            "SELECT COUNT(*) AS req, COALESCE(SUM(success),0) AS ok,"
-            " COALESCE(SUM(total_tokens),0) AS tokens FROM usage_log"
-            " WHERE model_name = ? AND model_code = ?",
-            (model["name"], model["model_id"]),
-        ).fetchone()
-
-
-# ============================================================
-# دکمه‌های شیشه‌ای رنگی
-# style: primary = آبی | success = سبز | danger = قرمز
-# ============================================================
-def btn(text: str, data: str, style: str = "primary") -> InlineKeyboardButton:
-    return InlineKeyboardButton(text, callback_data=data, style=style)
-
-
-def main_menu_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [
-            [
-                btn("💻 نوشتن کد", "mode:write", "primary"),
-                btn("🐞 تست و رفع باگ", "mode:debug", "success"),
-            ],
-            [
-                btn("💬 چت کدنویسی", "mode:chat", "primary"),
-                btn("📎 ارسال فایل", "mode:file", "success"),
-            ],
-            [
-                btn("📁 پروژه‌های من", "projects", "success"),
-                btn("👑 پنل مدیریت", "admin", "primary"),
-            ],
-            [btn("✨ قابلیت‌ها", "features", "success")],
-            [
-                btn("🧠 حافظه من", "memories", "primary"),
-                btn("ℹ️ راهنما", "help", "success"),
-            ],
-        ]
-    )
-
-
-def features_text() -> str:
-    return (
-        "✨ قابلیت‌های LOGIX AI\n"
-        "━━━━━━━━━━━━━━\n"
-        "🧩 قالب‌های آماده ربات\n"
-        "🌐 جستجوی وب با منبع\n"
-        "🎨 ساخت عکس\n"
-        "⏰ یادآوری‌ها\n"
-        "🤖 تیم ایجنت‌های هوش مصنوعی\n"
-        "🌐 ساخت سایت از یک جمله\n"
-        "🎙️ مکالمه صوتی و پاسخ صوتی فارسی\n"
-        "🐙 اتصال به GitHub\n"
-        "📄 خروجی PDF آخرین پاسخ\n"
-        "🧹 پاک‌کردن حافظه گفتگو\n\n"
-        "👇 یکی را انتخاب کن"
-    )
-
-
-def features_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [
-            [btn("🧩 قالب‌های آماده ربات", "templates", "success")],
-            [
-                btn("🌐 جستجوی وب", "websearch", "primary"),
-                btn("🎨 ساخت عکس", "imagegen", "success"),
-            ],
-            [
-                btn("⏰ یادآوری‌ها", "reminders", "primary"),
-                btn(
-                    "🎙️ پاسخ صوتی: "
-                    + ("روشن ✅" if get_setting("voice_reply") == "on" else "خاموش"),
-                    "voice:toggle",
-                    "success",
-                ),
-            ],
-            [
-                btn("🤖 تیم ایجنت‌ها", "agents", "success"),
-                btn("🌐 ساخت سایت", "website", "primary"),
-            ],
-            [
-                btn(
-                    "🎙️ مکالمه صوتی: "
-                    + ("روشن ✅" if get_setting("voice_chat") == "on" else "خاموش"),
-                    "voicechat:toggle",
-                    "success",
-                ),
-                btn("🐙 اتصال GitHub", "github", "primary"),
-            ],
-            [btn("📄 خروجی PDF آخرین پاسخ", "pdf:last", "primary")],
-            [btn("🧹 پاک‌کردن حافظه", "clear", "danger")],
-            [btn("🏠 منوی اصلی", "menu", "primary")],
-        ]
-    )
-
-
-def back_kb(target: str = "menu", label: str = "🏠 منوی اصلی") -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[btn(label, target, "primary")]])
-
-
-def cancel_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[btn("❌ لغو درخواست", "cancel", "danger")]])
-
-
-def welcome_text() -> str:
-    model = active_model()
-    if model:
-        status = f"🟢 آماده‌ام · مدل فعال: {model['name']}"
-    else:
-        status = "🟡 اول از پنل مدیریت یک مدل اضافه کن"
-    return (
-        "✨ LOGIX AI ✨\n"
-        "━━━━━━━━━━━━━━\n"
-        "سلام عرفان 👋\n"
-        "دستیار شخصی کدنویسی تو هستم.\n\n"
-        "💻 کد می‌نویسم و تست می‌کنم\n"
-        "🐞 باگ پیدا و اصلاح می‌کنم\n"
-        "🧩 با قالب آماده ربات می‌سازم\n"
-        "📎 هر فایلی را تحلیل می‌کنم\n"
-        "━━━━━━━━━━━━━━\n"
-        f"{status}\n\n"
-        "ایده‌ات را ساده بگو یا از دکمه‌ها شروع کن 👇"
-    )
-
-
-def is_admin(update: Update) -> bool:
-    user = update.effective_user
-    return bool(user and ADMIN_ID and user.id == ADMIN_ID)
-
-
-async def deny(update: Update) -> None:
-    user = update.effective_user
-    logger.warning(
-        "Unauthorized access attempt by user id %s", user.id if user else "unknown"
-    )
-    text = "⛔ این ربات شخصی است و فقط برای مالک آن فعال است."
-    if update.callback_query:
-        await update.callback_query.answer(text, show_alert=True)
-    elif update.effective_message:
-        await update.effective_message.reply_text(text)
-
-
-def mask_key(key: str) -> str:
-    key = key.strip()
-    if len(key) <= 8:
-        return "••••••••"
-    return f"{key[:4]}••••••••{key[-4:]}"
-
-
-def normalize_base_url(url: str) -> str:
-    """آدرس API را اصلاح می‌کند تا اشتباه‌های رایج کاربر خطا ندهند.
-
-    مثال: pirouter.ai ← https://api.pirouter.ai/v1
-          100milionseek.top ← https://100milionseek.top/v1
-    """
-    url = url.strip().rstrip("/")
-    url = url.split("#", 1)[0].split("?", 1)[0].rstrip("/")
-    if url and "://" not in url:
-        url = "https://" + url
-    url = url.removesuffix("/chat/completions")
-    parsed = urlparse(url)
-    host = (parsed.hostname or "").lower()
-    if host in ("pirouter.ai", "www.pirouter.ai"):
-        return "https://api.pirouter.ai/v1"
-    if host in ("100milionseek.top", "www.100milionseek.top"):
-        return "https://100milionseek.top/v1"
-    if parsed.path in ("", "/") and host and host != "api.deepseek.com":
-        # بیشتر سایت‌های سازگار با OpenAI مسیر /v1 دارند.
-        url = url.rstrip("/") + "/v1"
-    return url.rstrip("/")
-
-
-# ============================================================
-# ارتباط با مدل‌های هوش مصنوعی (API سازگار با OpenAI)
-# ============================================================
-def validate_base_url(url: str) -> str | None:
-    """اگر آدرس API امن و معتبر نباشد، متن خطا برمی‌گرداند؛ وگرنه None."""
-    if any(c.isspace() for c in (url or "")):
-        return "در آدرس API نباید فاصله باشد."
-    parsed = urlparse(url or "")
-    host = (parsed.hostname or "").lower()
-    if not host:
-        return "آدرس API معتبر نیست."
-    try:
-        _port = parsed.port
-    except ValueError:
-        return "پورت آدرس API معتبر نیست."
-    is_local = host in ("localhost", "127.0.0.1", "::1")
-    if parsed.scheme != "https" and not (is_local and parsed.scheme == "http"):
-        return "آدرس API باید با https:// شروع شود تا کلید API امن بماند."
-    if host in ("169.254.169.254", "100.100.100.200", "metadata.google.internal"):
-        return "این آدرس مجاز نیست."
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        ip = None
-    if (
-        ip is not None
-        and not is_local
-        and (ip.is_private or ip.is_reserved or ip.is_link_local or ip.is_multicast)
-    ):
-        return "آدرس IP داخلی یا خصوصی مجاز نیست؛ آدرس عمومی سرویس را وارد کن."
-    if parsed.username or parsed.password:
-        return "در آدرس API نباید نام کاربری یا رمز باشد."
-    return None
-
-
-class AIError(Exception):
-    def __init__(self, message: str, status: int | None = None):
-        super().__init__(message)
-        self.status = status
-
-
-def ai_headers(model) -> dict:
-    headers = {
-        "Authorization": f"Bearer {model['api_key']}",
-        "Content-Type": "application/json",
-    }
-    if "openrouter" in model["base_url"]:
-        headers["HTTP-Referer"] = "https://t.me"
-        headers["X-Title"] = "LOGIX AI"
-    return headers
-
-
-def friendly_http_error(status: int, body: str) -> str:
-    hints = {
-        400: "درخواست برای این مدل معتبر نیست (شاید نام مدل یا فرمت فایل پشتیبانی نمی‌شود).",
-        401: "کلید API اشتباه یا منقضی شده است.",
-        403: "دسترسی با این کلید API مجاز نیست.",
-        404: "مدل یا آدرس API پیدا نشد؛ نام مدل و Base URL را بررسی کن.",
-        429: "محدودیت درخواست یا موجودی API تمام شده است؛ کمی بعد دوباره تلاش کن.",
-    }
-    # متن واقعی خطای سرویس را از JSON بیرون می‌کشیم تا پیام تمیز دیده شود
-    message, code, link_url = "", "", ""
-    try:
-        error = (json.loads(body or "{}") or {}).get("error") or {}
-        if isinstance(error, dict):
-            message = str(error.get("message") or "")
-            code = str(error.get("code") or "")
-            link_url = str(error.get("link_url") or "")
-        elif error:
-            message = str(error)
-    except (ValueError, AttributeError):
-        pass
-    if code == "link_required" or "linked GitHub or Telegram" in message:
-        return (
-            "خطای 403: حساب تو در این سایت هنوز کامل فعال نشده است.\n"
-            "برای استفاده رایگان باید حساب GitHub یا تلگرامت را به حسابت در "
-            "سایت وصل کنی:\n"
-            f"{link_url or 'https://100milionseek.top/dashboard'}\n"
-            "بعد از وصل‌کردن، برگرد و «تست دوباره» را بزن."
-        )
-    hint = hints.get(status, "خطای سمت سرویس مدل رخ داد.")
-    detail = re.sub(r"\s+", " ", message).strip()[:300]
-    if not detail and body and not body.strip().startswith("{"):
-        detail = re.sub(r"\s+", " ", body).strip()[:300]
-    return f"خطای {status}: {hint}" + (f"\nجزئیات سرویس: {detail}" if detail else "")
-
-
-def _content_text(content) -> str:
-    """متن پاسخ را از هر شکلی که سرویس بدهد بیرون می‌کشد."""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts = []
-        for part in content:
-            if isinstance(part, dict):
-                parts.append(str(part.get("text") or part.get("content") or ""))
-            elif isinstance(part, str):
-                parts.append(part)
-        return "".join(parts)
-    return ""
-
-
-def extract_answer(data) -> str:
-    """پاسخ مدل را از ساختارهای مختلف سرویس‌ها می‌خواند."""
-    if not isinstance(data, dict):
-        return ""
-    if data.get("error"):
-        err = data["error"]
-        message = err.get("message") if isinstance(err, dict) else str(err)
-        raise AIError(f"خطای سرویس مدل: {message}")
-    choices = data.get("choices") or []
-    if choices and isinstance(choices[0], dict):
-        choice = choices[0]
-        message = choice.get("message") or choice.get("delta") or {}
-        text = _content_text(message.get("content"))
-        if not text.strip():
-            text = _content_text(choice.get("text"))
-        if not text.strip():
-            # بعضی مدل‌های استدلالی پاسخ را در reasoning_content می‌گذارند
-            text = _content_text(message.get("reasoning_content"))
-        return text.strip()
-    # بعضی سرویس‌ها مستقیم فیلدهای دیگری برمی‌گردانند
-    for key in ("output_text", "text", "response", "content"):
-        text = _content_text(data.get(key))
-        if text.strip():
-            return text.strip()
-    return ""
-
-
-def adapt_payload(payload: dict, body: str) -> bool:
-    """اگر سرویس پارامتری را قبول نکرد، درخواست را با شکل سازگار دوباره می‌فرستد.
-
-    خیلی از سایت‌ها مدل سالم دارند ولی مثلاً temperature یا stream_options
-    یا max_tokens را قبول نمی‌کنند؛ به‌جای خطای الکی، همان پارامتر حذف یا
-    تبدیل می‌شود و درخواست دوباره تلاش می‌شود.
-    """
-    text = (body or "").lower()
-    changed = False
-    # پارامتر ناشناخته/پشتیبانی‌نشده را از متن خطا پیدا و حذف کن
-    for match in re.finditer(
-        r"(?:unsupported|unknown|unrecognized|invalid)[^a-z0-9_]{0,20}"
-        r"(?:parameter|field|argument)?[^a-z0-9_]{0,10}['\"]?([a-z_][a-z0-9_]*)",
-        text,
-    ):
-        key = match.group(1)
-        if key in payload and key not in ("model", "messages"):
-            payload.pop(key, None)
-            changed = True
-    if "max_completion_tokens" in text and "max_tokens" in payload:
-        payload["max_completion_tokens"] = payload.pop("max_tokens")
-        changed = True
-    for key in (
-        "temperature",
-        "stream_options",
-        "top_p",
-        "frequency_penalty",
-        "presence_penalty",
-    ):
-        if key in text and key in payload:
-            payload.pop(key, None)
-            changed = True
-    if "stream" in text and payload.get("stream"):
-        payload.pop("stream", None)
-        payload.pop("stream_options", None)
-        changed = True
-    # سقف توکن مدل کمتر از درخواست است؛ کوچک‌ترش کن و دوباره بفرست
-    token_key = (
-        "max_completion_tokens" if "max_completion_tokens" in payload else "max_tokens"
-    )
-    if token_key in payload and any(
-        word in text
-        for word in (
-            "max_tokens",
-            "max_completion_tokens",
-            "too large",
-            "maximum",
-            "context length",
-            "too long",
-        )
-    ):
-        current = _safe_int(payload.get(token_key))
-        smaller = 4096 if current > 4096 else 1024 if current > 1024 else 0
-        if smaller and smaller < current:
-            payload[token_key] = smaller
-            changed = True
-    # بعضی مدل‌ها نقش system یا عکس را قبول نمی‌کنند
-    messages = payload.get("messages") or []
-    if "system" in text and any(m.get("role") == "system" for m in messages):
-        payload["messages"] = [
-            {**m, "role": "user"} if m.get("role") == "system" else m for m in messages
-        ]
-        changed = True
-    if any(word in text for word in ("image_url", "image", "vision", "multimodal")):
-        new_messages = []
-        stripped = False
-        for m in messages:
-            content = m.get("content")
-            if isinstance(content, list):
-                texts = [
-                    part.get("text", "")
-                    for part in content
-                    if isinstance(part, dict) and part.get("type") == "text"
-                ]
-                new_messages.append(
-                    {
-                        **m,
-                        "content": "\n".join(texts) + "\n(عکس برای این مدل ارسال نشد)",
-                    }
-                )
-                stripped = True
-            else:
-                new_messages.append(m)
-        if stripped:
-            payload["messages"] = new_messages
-            changed = True
-    return changed
-
-
-def _retry_wait(resp, attempt: int) -> float:
-    try:
-        wait = float(resp.headers.get("retry-after") or 0)
-    except (TypeError, ValueError):
-        wait = 0
-    return min(max(wait, 2 * (attempt + 1)), 15)
-
-
-_http_client: httpx.AsyncClient | None = None
-
-
-def http_client() -> httpx.AsyncClient:
-    """یک اتصال مشترک و ماندگار؛ هر درخواست از نو وصل نمی‌شود و سریع‌تر است."""
-    global _http_client
-    if _http_client is None or _http_client.is_closed:
-        _http_client = httpx.AsyncClient(
-            timeout=httpx.Timeout(AI_TIMEOUT, connect=10),
-            trust_env=False,
-            follow_redirects=True,
-            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
-        )
-    return _http_client
-
-
-async def call_ai(
-    model,
-    messages: list[dict],
-    max_tokens: int | None = None,
-    usage_out: dict | None = None,
-) -> str:
-    if not (model.get("api_key") or "").strip():
-        raise AIError(
-            "کلید API این مدل خوانده نمی‌شود؛ از پنل مدیریت ← لیست مدل‌ها ← "
-            "ویرایش مدل، کلید API را دوباره وارد کن.",
-            status=401,
-        )
-    base_url = normalize_base_url(model["base_url"])
-    if error := validate_base_url(base_url):
-        raise AIError(error, status=400)
-    url = f"{base_url}/chat/completions"
-    payload = {
-        "model": model["model_id"],
-        "messages": messages,
-        "temperature": model_temperature(model),
-        "max_tokens": model_max_tokens(model, max_tokens),
-    }
-    last_error: Exception | None = None
-    for attempt in range(6):
-        try:
-            resp = await http_client().post(
-                url, json=payload, headers=ai_headers(model)
-            )
-        except httpx.TimeoutException:
-            if attempt == 0:
-                continue
-            raise AIError("پاسخ مدل خیلی طول کشید و زمان تمام شد؛ دوباره تلاش کن.")
-        except httpx.InvalidURL:
-            raise AIError(
-                "آدرس API معتبر نیست؛ از پنل مدیریت آدرس مدل را بررسی کن.", status=400
-            )
-        except httpx.HTTPError as exc:
-            last_error = exc
-            if attempt < 2:
-                await asyncio.sleep(1 * (attempt + 1))
-                continue
-            break
-        if (resp.status_code in (408, 429) or resp.status_code >= 500) and attempt < 3:
-            await asyncio.sleep(_retry_wait(resp, attempt))
-            continue
-        if (
-            resp.status_code in (400, 404, 405, 409, 422, 501)
-            and attempt < 5
-            and adapt_payload(payload, resp.text)
-        ):
-            continue
-        if resp.status_code != 200:
-            raise AIError(
-                friendly_http_error(resp.status_code, resp.text),
-                status=resp.status_code,
-            )
-        try:
-            data = resp.json()
-        except ValueError:
-            plain = resp.text.strip()
-            if plain and not plain.lower().startswith(("<!doctype", "<html")):
-                return plain
-            raise AIError("پاسخ سرویس مدل خوانا نبود؛ دوباره تلاش کن.")
-        answer = extract_answer(data)
-        if not answer:
-            raise AIError(
-                "مدل پاسخ خالی برگرداند؛ دوباره تلاش کن یا مدل دیگری انتخاب کن."
-            )
-        if usage_out is not None:
-            usage_out.update(parse_usage(data))
-        return answer
-    raise AIError(f"اتصال به سرویس مدل برقرار نشد: {last_error}")
-
-
-def parse_sse_line(line: str) -> tuple[str, dict | None, bool]:
-    """یک خط از پاسخ استریم را می‌خواند: (متن جدید، آمار مصرف، پایان؟)"""
-    line = (line or "").strip()
-    if not line.startswith("data:"):
-        return "", None, False
-    payload = line[5:].strip()
-    if payload == "[DONE]":
-        return "", None, True
-    try:
-        data = json.loads(payload)
-    except ValueError:
-        return "", None, False
-    if not isinstance(data, dict):
-        return "", None, False
-    if data.get("error"):
-        err = data["error"]
-        message = err.get("message") if isinstance(err, dict) else str(err)
-        raise AIError(f"خطای مدل هنگام پاسخ زنده: {message}")
-    delta = ""
-    choices = data.get("choices") or []
-    if choices and isinstance(choices[0], dict):
-        choice = choices[0]
-        delta_obj = choice.get("delta") or choice.get("message") or {}
-        delta = _content_text(delta_obj.get("content")) or _content_text(
-            choice.get("text")
-        )
-    usage = parse_usage(data) if data.get("usage") else None
-    return delta, usage, False
-
-
-async def call_ai_stream(
-    model,
-    messages: list[dict],
-    on_delta=None,
-    usage_out: dict | None = None,
-    max_tokens: int | None = None,
-) -> str:
-    """پاسخ زنده (استریم)؛ اگر سرویس پارامتری را قبول نکرد، سازگار و دوباره تلاش می‌شود."""
-    if not (model.get("api_key") or "").strip():
-        raise AIError(
-            "کلید API این مدل خوانده نمی‌شود؛ از پنل مدیریت ← لیست مدل‌ها ← "
-            "ویرایش مدل، کلید API را دوباره وارد کن.",
-            status=401,
-        )
-    base_url = normalize_base_url(model["base_url"])
-    if error := validate_base_url(base_url):
-        raise AIError(error, status=400)
-    url = f"{base_url}/chat/completions"
-    payload = {
-        "model": model["model_id"],
-        "messages": messages,
-        "temperature": model_temperature(model),
-        "max_tokens": model_max_tokens(model, max_tokens),
-        "stream": True,
-        "stream_options": {"include_usage": True},
-    }
-    headers = {**ai_headers(model), "Accept": "text/event-stream"}
-    for attempt in range(4):
-        chunks: list[str] = []
-        try:
-            async with http_client().stream(
-                "POST", url, json=payload, headers=headers
-            ) as resp:
-                if resp.status_code != 200:
-                    body = (await resp.aread()).decode("utf-8", "replace")
-                    if (
-                        resp.status_code in (408, 429) or resp.status_code >= 500
-                    ) and attempt < 2:
-                        await asyncio.sleep(_retry_wait(resp, attempt))
-                        continue
-                    if (
-                        resp.status_code in (400, 404, 405, 409, 422, 501)
-                        and attempt < 3
-                    ) and adapt_payload(payload, body):
-                        continue
-                    raise AIError(
-                        friendly_http_error(resp.status_code, body),
-                        status=resp.status_code,
-                    )
-                if "application/json" in resp.headers.get("content-type", ""):
-                    # بعضی سرویس‌ها استریم را نادیده می‌گیرند و پاسخ کامل می‌دهند
-                    raw = (await resp.aread()).decode("utf-8", "replace")
-                    try:
-                        data = json.loads(raw)
-                    except ValueError:
-                        if raw.strip():
-                            if on_delta:
-                                on_delta(raw.strip())
-                            return raw.strip()
-                        raise AIError("مدل پاسخ خالی برگرداند.")
-                    answer = extract_answer(data)
-                    if usage_out is not None:
-                        usage_out.update(parse_usage(data))
-                    if not answer:
-                        raise AIError("مدل پاسخ خالی برگرداند.")
-                    if on_delta:
-                        on_delta(answer)
-                    return answer
-                async for line in resp.aiter_lines():
-                    delta, usage, done = parse_sse_line(line)
-                    if usage and usage_out is not None:
-                        usage_out.update(usage)
-                    if delta:
-                        chunks.append(delta)
-                        if on_delta:
-                            on_delta("".join(chunks))
-                    if done:
-                        break
-        except httpx.TimeoutException:
-            raise AIError("پاسخ مدل خیلی طول کشید و زمان تمام شد؛ دوباره تلاش کن.")
-        except httpx.InvalidURL:
-            raise AIError(
-                "آدرس API معتبر نیست؛ از پنل مدیریت آدرس مدل را بررسی کن.", status=400
-            )
-        except httpx.HTTPError as exc:
-            if attempt < 1 and not chunks:
-                await asyncio.sleep(2)
-                continue
-            raise AIError(f"اتصال به سرویس مدل برقرار نشد: {exc}")
-        answer = "".join(chunks).strip()
-        if answer:
-            return answer
-        # استریم خالی بود؛ یک بار بدون stream_options دوباره تلاش کن
-        if attempt == 0 and payload.pop("stream_options", None) is not None:
-            continue
-        raise AIError("مدل پاسخ خالی برگرداند؛ دوباره تلاش کن یا مدل دیگری انتخاب کن.")
-    raise AIError("مدل پاسخ خالی برگرداند؛ دوباره تلاش کن یا مدل دیگری انتخاب کن.")
-
-
-def stream_preview(partial: str) -> str:
-    """پیش‌نمایش تمیز پاسخ زنده؛ کد نیمه‌کاره به صورت پیام کوتاه دیده می‌شود."""
-    text = CODE_BLOCK_RE.sub("📄 کد در فایل زیر ارسال شد.", partial or "")
-    if text.count("```") % 2 == 1:
-        text = text[: text.rfind("```")].rstrip() + "\n💻 در حال نوشتن کد..."
-    text = text.strip()
-    if len(text) > 3000:
-        text = "…" + text[-3000:]
-    return "✍️✨ LOGIX AI در حال نوشتن پاسخ...\n━━━━━━━━━━━━━━\n" + (text or "...")
-
-
-async def test_model_connection(model) -> tuple[bool, str]:
-    """تست واقعی مدل با یک درخواست کوچک. خروجی: (موفق؟، پیام)"""
-    started = time.time()
-    usage: dict = {}
-    try:
-        answer = await call_ai(
-            model,
-            [{"role": "user", "content": "فقط بنویس: OK"}],
-            max_tokens=1024,
-            usage_out=usage,
-        )
-        elapsed = time.time() - started
-        record_usage(model, "test", True, usage, int(elapsed * 1000))
-        return (
-            True,
-            f"✅ مدل سالم است و پاسخ داد ({elapsed:.1f} ثانیه)\nپاسخ تست: {answer[:100]}",
-        )
-    except Exception as exc:  # noqa: BLE001
-        record_usage(model, "test", False, usage, int((time.time() - started) * 1000))
-        return False, f"❌ تست مدل ناموفق بود.\n{exc}"
-
-
-async def transcribe_audio(model, filename: str, data: bytes) -> str | None:
-    """تبدیل صدا به متن، اگر سرویس مدل فعال از Whisper پشتیبانی کند."""
-    base = normalize_base_url(model["base_url"])
-    if validate_base_url(base):
-        return None
-    if "groq" in base:
-        whisper_model = "whisper-large-v3-turbo"
-    elif "openai" in base:
-        whisper_model = "whisper-1"
-    else:
-        return None
-    try:
-        async with httpx.AsyncClient(timeout=AI_TIMEOUT, trust_env=False) as client:
-            resp = await client.post(
-                f"{base}/audio/transcriptions",
-                headers={"Authorization": f"Bearer {model['api_key']}"},
-                data={"model": whisper_model},
-                files={"file": (filename, data)},
-            )
-        if resp.status_code == 200:
-            record_usage(model, "voice", True)
-            return (resp.json().get("text") or "").strip() or None
-    except (httpx.HTTPError, ValueError):
-        pass
-    return None
-
-
-# ============================================================
-# استخراج و تست خودکار کد
-# ============================================================
-CODE_BLOCK_RE = re.compile(r"```([\w#+.-]*)\s*\n(.*?)```", re.DOTALL)
-
-LANG_FILES = {
-    "python": "main.py",
-    "py": "main.py",
-    "javascript": "index.js",
-    "js": "index.js",
-    "typescript": "index.ts",
-    "ts": "index.ts",
-    "html": "index.html",
-    "css": "style.css",
-    "bash": "script.sh",
-    "sh": "script.sh",
-    "shell": "script.sh",
-    "json": "data.json",
-    "sql": "query.sql",
-    "java": "Main.java",
-    "c": "main.c",
-    "cpp": "main.cpp",
-    "c++": "main.cpp",
-    "php": "index.php",
-    "go": "main.go",
-    "rust": "main.rs",
-    "yaml": "config.yaml",
-    "yml": "config.yaml",
-    "xml": "data.xml",
-    "markdown": "README.md",
-    "md": "README.md",
-}
-
-# کدهایی که نباید روی هاست اجرا شوند (فقط سینتکسشان چک می‌شود)
-NO_RUN_PATTERNS = [
-    (r"\binput\s*\(", "از کاربر ورودی می‌گیرد"),
-    (
-        r"run_polling|start_polling|infinity_polling|run_forever|app\.run|uvicorn\.run",
-        "ربات/سرور است و دائم اجرا می‌ماند",
-    ),
-    (r"while\s+True\s*:", "حلقه بی‌نهایت دارد"),
-    (r"\b(requests|httpx|aiohttp|urllib|socket|websocket)\b", "به اینترنت وصل می‌شود"),
-    (r"\b(telegram|aiogram|discord|telebot|pyrogram)\b", "کد ربات است"),
-    (r"\b(os|sys|subprocess|shutil|pathlib)\b", "به فایل‌ها/سیستم دسترسی دارد"),
-    (r"\b(open|eval|exec|__import__)\s*\(", "عملیات فایل یا اجرای پویا دارد"),
-    (r"\b(flask|fastapi|django)\b", "وب‌سرور است"),
-    (r"setInterval|createServer|\.listen\s*\(", "سرور/تایمر دائمی دارد"),
-    (
-        r"require\s*\(\s*['\"](fs|http|https|net|child_process)['\"]",
-        "به فایل/شبکه دسترسی دارد",
-    ),
-]
-
-
-def extract_code_blocks(text: str) -> list[tuple[str, str]]:
-    blocks = []
-    for lang, code in CODE_BLOCK_RE.findall(text or ""):
-        code = code.strip("\n")
-        if code.strip():
-            blocks.append(((lang or "text").lower(), code))
-    return blocks
-
-
-FILENAME_RE = re.compile(
-    r"([A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*"
-    r"\.(?:py|js|ts|html|css|json|txt|md|sh|yml|yaml|toml|ini|cfg|env|sql|"
-    r"java|c|cpp|h|php|go|rs|xml|csv|gitignore))\b"
-)
-EXT_LANGS = {
-    ".py": "python",
-    ".js": "javascript",
-    ".ts": "typescript",
-    ".html": "html",
-    ".css": "css",
-    ".json": "json",
-    ".md": "markdown",
-    ".sh": "bash",
-    ".yml": "yaml",
-    ".yaml": "yaml",
-    ".sql": "sql",
-    ".java": "java",
-    ".c": "c",
-    ".cpp": "cpp",
-    ".php": "php",
-    ".go": "go",
-    ".rs": "rust",
-    ".xml": "xml",
-    ".txt": "text",
-}
-
-
-def sanitize_filename(name: str) -> str:
-    parts = [
-        part
-        for part in name.replace("\\", "/").split("/")
-        if part and part not in (".", "..")
-    ]
-    cleaned = "/".join(re.sub(r"[^A-Za-z0-9_.-]", "_", part) for part in parts)
-    return cleaned[:100] or "code.txt"
-
-
-def extract_named_blocks(text: str) -> list[dict]:
-    """بلوک‌های کد همراه نام فایلی که مدل قبل از هر بلوک نوشته است."""
-    blocks, last_end = [], 0
-    for match in CODE_BLOCK_RE.finditer(text or ""):
-        lang = (match.group(1) or "text").lower()
-        code = match.group(2).strip("\n")
-        before = (text or "")[last_end : match.start()][-250:]
-        last_end = match.end()
-        if not code.strip():
-            continue
-        names = FILENAME_RE.findall(before)
-        filename = sanitize_filename(names[-1]) if names else None
-        if filename and lang in ("text", ""):
-            lang = EXT_LANGS.get(Path(filename).suffix.lower(), lang)
-        blocks.append({"lang": lang, "code": code, "filename": filename})
-    return blocks
-
-
-def _limit_resources() -> None:  # فقط روی لینوکس (هاست) اجرا می‌شود
-    try:
-        import resource
-
-        resource.setrlimit(resource.RLIMIT_CPU, (5, 5))
-        resource.setrlimit(resource.RLIMIT_AS, (256 * 1024 * 1024, 256 * 1024 * 1024))
-        resource.setrlimit(resource.RLIMIT_FSIZE, (1024 * 1024, 1024 * 1024))
-        resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
-    except (OSError, ValueError, ImportError):
-        pass
-
-
-def _run_sandboxed(cmd: list[str], code: str, suffix: str) -> tuple[bool, str]:
-    """اجرای محدود و زمان‌دار کد در پوشه موقت، بدون متغیرهای محیطی ربات."""
-    with tempfile.TemporaryDirectory(prefix="logix_test_") as tmp:
-        script = Path(tmp) / f"test_code{suffix}"
-        script.write_text(code, encoding="utf-8")
-        env = {
-            "PATH": os.getenv("PATH", "/usr/local/bin:/usr/bin:/bin"),
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "PYTHONNOUSERSITE": "1",
-            "HOME": tmp,
-            "TMPDIR": tmp,
-        }
-        proc = subprocess.Popen(
-            cmd + [str(script)],
-            cwd=tmp,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=os.name == "posix",
-            preexec_fn=_limit_resources if os.name == "posix" else None,  # noqa: PLW1509
-        )
-        try:
-            out, err = proc.communicate(timeout=CODE_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            try:
-                if os.name == "posix":
-                    os.killpg(proc.pid, signal.SIGKILL)
-                else:
-                    proc.kill()
-            except (ProcessLookupError, PermissionError):
-                pass
-            proc.wait()
-            return False, (
-                f"اجرا بیش از {CODE_TIMEOUT} ثانیه طول کشید و متوقف شد "
-                "(احتمال حلقه بی‌نهایت)."
-            )
-        out, err = (out or "").strip(), (err or "").strip()
-        if proc.returncode == 0:
-            detail = f"\nخروجی برنامه:\n{out[:1500]}" if out else " (بدون خروجی)"
-            return True, f"اجرا موفق بود.{detail}"
-        return False, f"هنگام اجرا خطا داد:\n{(err or out)[-2000:]}"
-
-
-def test_code(lang: str, code: str) -> dict:
-    """
-    تست یک بلوک کد.
-    خروجی: {ok: bool, executed: bool, report: str}
-    """
-    lang = (lang or "text").lower()
-    no_run_reason = next(
-        (reason for pattern, reason in NO_RUN_PATTERNS if re.search(pattern, code)),
-        None,
-    )
-
-    if lang in ("python", "py"):
-        try:
-            tree = ast.parse(code)
-            compile(tree, "<code>", "exec")
-        except SyntaxError as exc:
-            return {
-                "ok": False,
-                "executed": False,
-                "report": f"❌ خطای سینتکس پایتون در خط {exc.lineno}: {exc.msg}",
-            }
-        warnings = []
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id in ("eval", "exec")
-            ):
-                warnings.append(
-                    f"استفاده از {node.func.id}() در خط {node.lineno} خطرناک است"
-                )
-        warn_text = ("\n⚠️ " + "؛ ".join(warnings)) if warnings else ""
-        if no_run_reason:
-            return {
-                "ok": True,
-                "executed": False,
-                "report": f"✅ سینتکس پایتون سالم است. اجرا نشد چون {no_run_reason}.{warn_text}",
-            }
-        ok, detail = _run_sandboxed([sys.executable, "-I"], code, ".py")
-        icon = "✅" if ok else "❌"
-        return {
-            "ok": ok,
-            "executed": True,
-            "report": f"✅ سینتکس پایتون سالم است.\n{icon} {detail}{warn_text}",
-        }
-
-    if lang in ("javascript", "js"):
-        node = shutil.which("node")
-        if not node:
-            return {
-                "ok": True,
-                "executed": False,
-                "report": "ℹ️ روی این هاست Node.js نیست؛ کد جاوااسکریپت اجرا نشد.",
-            }
-        with tempfile.TemporaryDirectory(prefix="logix_test_") as tmp:
-            script = Path(tmp) / "test_code.js"
-            script.write_text(code, encoding="utf-8")
-            check = subprocess.run(
-                [node, "--check", str(script)],
-                capture_output=True,
-                check=False,
-                text=True,
-                timeout=CODE_TIMEOUT,
-            )
-        if check.returncode != 0:
-            return {
-                "ok": False,
-                "executed": False,
-                "report": f"❌ خطای سینتکس جاوااسکریپت:\n{check.stderr.strip()[-1500:]}",
-            }
-        if no_run_reason:
-            return {
-                "ok": True,
-                "executed": False,
-                "report": f"✅ سینتکس جاوااسکریپت سالم است. اجرا نشد چون {no_run_reason}.",
-            }
-        ok, detail = _run_sandboxed([node], code, ".js")
-        icon = "✅" if ok else "❌"
-        return {
-            "ok": ok,
-            "executed": True,
-            "report": f"✅ سینتکس جاوااسکریپت سالم است.\n{icon} {detail}",
-        }
-
-    if lang in ("bash", "sh", "shell"):
-        bash = shutil.which("bash")
-        if not bash:
-            return {"ok": True, "executed": False, "report": "ℹ️ اسکریپت شل تست نشد."}
-        with tempfile.TemporaryDirectory(prefix="logix_test_") as tmp:
-            script = Path(tmp) / "test_code.sh"
-            script.write_text(code, encoding="utf-8")
-            check = subprocess.run(
-                [bash, "-n", str(script)],
-                capture_output=True,
-                check=False,
-                text=True,
-                timeout=CODE_TIMEOUT,
-            )
-        if check.returncode != 0:
-            return {
-                "ok": False,
-                "executed": False,
-                "report": f"❌ خطای سینتکس شل:\n{check.stderr.strip()[-1500:]}",
-            }
-        return {
-            "ok": True,
-            "executed": False,
-            "report": "✅ سینتکس شل سالم است. برای امنیت روی هاست اجرا نشد.",
-        }
-
-    if lang == "json":
-        try:
-            json.loads(code)
-            return {"ok": True, "executed": False, "report": "✅ JSON معتبر است."}
-        except json.JSONDecodeError as exc:
-            return {
-                "ok": False,
-                "executed": False,
-                "report": f"❌ JSON نامعتبر است: {exc.msg} (خط {exc.lineno})",
-            }
-
-    if lang == "sql":
-        try:
-            conn = sqlite3.connect(":memory:")
-            conn.executescript(code)
-            conn.close()
-            return {
-                "ok": True,
-                "executed": True,
-                "report": "✅ SQL روی دیتابیس آزمایشی بدون خطا اجرا شد.",
-            }
-        except sqlite3.Error as exc:
-            return {"ok": False, "executed": True, "report": f"❌ خطای SQL: {exc}"}
-
-    return {
-        "ok": True,
-        "executed": False,
-        "report": f"ℹ️ برای زبان {lang} تست خودکار روی این هاست ممکن نیست؛ کد بررسی ظاهری شد.",
-    }
-
-
-def test_all_blocks(blocks: list[tuple[str, str]]) -> tuple[bool, str]:
-    if not blocks:
-        return True, ""
-    lines = ["🧪 گزارش تست خودکار کد:"]
-    all_ok = True
-    for i, (lang, code) in enumerate(blocks, 1):
-        result = test_code(lang, code)
-        all_ok = all_ok and result["ok"]
-        filename = LANG_FILES.get(lang, "code.txt")
-        lines.append(f"\n📄 فایل {i} ({filename}):\n{result['report']}")
-    return all_ok, "\n".join(lines)
-
-
-# ============================================================
-# خواندن همه فرمت‌های فایل
-# ============================================================
-TEXT_EXTENSIONS = {
-    ".py",
-    ".js",
-    ".ts",
-    ".jsx",
-    ".tsx",
-    ".html",
-    ".htm",
-    ".css",
-    ".scss",
-    ".json",
-    ".xml",
-    ".yaml",
-    ".yml",
-    ".toml",
-    ".ini",
-    ".cfg",
-    ".env",
-    ".txt",
-    ".md",
-    ".csv",
-    ".tsv",
-    ".log",
-    ".sh",
-    ".bat",
-    ".ps1",
-    ".java",
-    ".c",
-    ".h",
-    ".cpp",
-    ".hpp",
-    ".cs",
-    ".php",
-    ".go",
-    ".rs",
-    ".rb",
-    ".swift",
-    ".kt",
-    ".sql",
-    ".vue",
-    ".svelte",
-    ".dockerfile",
-    ".gitignore",
-    ".properties",
-    ".gradle",
-    ".lua",
-    ".pl",
-    ".r",
-}
-IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
-
-
-def decode_text(data: bytes) -> str:
-    for encoding in ("utf-8-sig", "utf-16", "cp1256", "latin-1"):
-        try:
-            return data.decode(encoding)
-        except (UnicodeDecodeError, LookupError):
-            continue
-    return data.decode("utf-8", errors="replace")
-
-
-def extract_pdf(data: bytes) -> str:
-    try:
-        from pypdf import PdfReader
-    except ImportError:
-        return "[کتابخانه خواندن PDF نصب نیست]"
-    reader = PdfReader(io.BytesIO(data))
-    pages = []
-    for i, page in enumerate(reader.pages[:30], 1):
-        pages.append(f"--- صفحه {i} ---\n{page.extract_text() or ''}")
-    return "\n".join(pages)
-
-
-def extract_docx(data: bytes) -> str:
-    with zipfile.ZipFile(io.BytesIO(data)) as zf:
-        xml_bytes = zf.read("word/document.xml")
-    root = ElementTree.fromstring(xml_bytes)
-    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
-    paragraphs = []
-    for para in root.iter(f"{{{ns['w']}}}p"):
-        text = "".join(node.text or "" for node in para.iter(f"{{{ns['w']}}}t"))
-        if text.strip():
-            paragraphs.append(text)
-    return "\n".join(paragraphs)
-
-
-def extract_xlsx(data: bytes) -> str:
-    texts: list[str] = []
-    with zipfile.ZipFile(io.BytesIO(data)) as zf:
-        names = zf.namelist()
-        if "xl/sharedStrings.xml" in names:
-            root = ElementTree.fromstring(zf.read("xl/sharedStrings.xml"))
-            for node in root.iter():
-                if node.tag.endswith("}t") and node.text:
-                    texts.append(node.text)
-        for name in names:
-            if re.match(r"xl/worksheets/sheet\d+\.xml", name):
-                root = ElementTree.fromstring(zf.read(name))
-                for node in root.iter():
-                    if node.tag.endswith("}v") and node.text:
-                        texts.append(node.text)
-    return "\n".join(texts[:2000])
-
-
-def extract_zip(data: bytes) -> str:
-    parts: list[str] = []
-    total = 0
-    with zipfile.ZipFile(io.BytesIO(data)) as zf:
-        infos = [i for i in zf.infolist() if not i.is_dir()]
-        parts.append(
-            "فایل‌های داخل زیپ:\n"
-            + "\n".join(f"- {i.filename} ({i.file_size} بایت)" for i in infos[:100])
-        )
-        if len(infos) > 500 or sum(i.file_size for i in infos) > 50 * 1024 * 1024:
-            parts.append("\n[زیپ خیلی بزرگ است؛ فقط فهرست فایل‌ها خوانده شد]")
-            return "\n".join(parts)
-        for info in infos:
-            ext = Path(info.filename).suffix.lower()
-            if (
-                ext in TEXT_EXTENSIONS
-                and info.file_size <= 200_000
-                and total < MAX_TEXT_CHARS
-            ):
-                try:
-                    with zf.open(info) as member:
-                        content = decode_text(member.read(200_001))
-                except (OSError, RuntimeError, EOFError, zipfile.BadZipFile):
-                    continue
-                total += len(content)
-                parts.append(f"\n===== {info.filename} =====\n{content}")
-            if total >= MAX_TEXT_CHARS:
-                parts.append("\n[بقیه فایل‌ها به دلیل حجم زیاد خوانده نشدند]")
-                break
-    return "\n".join(parts)
-
-
-def extract_strings(data: bytes, limit: int = 300) -> str:
-    found = re.findall(rb"[\x20-\x7e]{5,}", data[:2_000_000])
-    strings = [s.decode("ascii", errors="ignore") for s in found[:limit]]
-    return "\n".join(strings)
-
-
-def extract_file_content(filename: str, data: bytes) -> tuple[str, str]:
-    """
-    خروجی: (نوع محتوا, متن استخراج‌شده)
-    نوع: text | image | binary
-    """
-    ext = Path(filename or "").suffix.lower()
-    mime = mimetypes.guess_type(filename or "")[0] or ""
-    try:
-        if ext in IMAGE_EXTENSIONS or mime.startswith("image/"):
-            return "image", ""
-        if ext == ".pdf":
-            return "text", extract_pdf(data)
-        if ext == ".docx":
-            return "text", extract_docx(data)
-        if ext == ".xlsx":
-            return "text", extract_xlsx(data)
-        if ext in (".zip", ".jar", ".apk"):
-            return "text", extract_zip(data)
-        if ext in TEXT_EXTENSIONS or mime.startswith("text/") or not ext:
-            text = decode_text(data)
-            printable = sum(ch.isprintable() or ch in "\n\r\t" for ch in text[:5000])
-            if text and printable / max(len(text[:5000]), 1) > 0.85:
-                return "text", text
-            return "binary", extract_strings(data)
-        return "binary", extract_strings(data)
-    except Exception as exc:  # noqa: BLE001 - هر فایلی باید یک خروجی بدهد
-        logger.warning("File extract failed for %s: %s", filename, exc)
-        return "binary", extract_strings(data)
-
-
-def guess_code_lang(filename: str) -> str | None:
-    ext = Path(filename or "").suffix.lower()
-    return {
-        ".py": "python",
-        ".js": "javascript",
-        ".ts": "typescript",
-        ".sh": "bash",
-        ".json": "json",
-        ".sql": "sql",
-        ".html": "html",
-        ".css": "css",
-        ".php": "php",
-        ".java": "java",
-        ".c": "c",
-        ".cpp": "cpp",
-        ".go": "go",
-        ".rs": "rust",
-    }.get(ext)
-
-
-def human_size(size: int) -> str:
-    for unit in ("بایت", "کیلوبایت", "مگابایت"):
-        if size < 1024 or unit == "مگابایت":
-            return f"{size:.0f} {unit}" if unit == "بایت" else f"{size:.1f} {unit}"
-        size /= 1024
-    return f"{size} بایت"
-
-
-# ============================================================
-# انیمیشن فکر کردن + دکمه لغو + ارسال پاسخ
-# ============================================================
-def fa_digits(value) -> str:
-    return str(value).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
-
-
-THINKING_SPINNER = ["◐", "◓", "◑", "◒"]
-
-
-def thinking_frame(frame: int, phase: str, elapsed: int) -> str:
-    """انیمیشن فکر کردن شیک و متوسط: چرخان، نوار پیشرفت و مرحله."""
-    spinner = THINKING_SPINNER[frame % len(THINKING_SPINNER)]
-    filled = min(10, 1 + elapsed // 3) if elapsed else 1
-    if elapsed >= 30:
-        filled = 1 + (frame % 10)
-    bar = "▰" * filled + "▱" * (10 - filled)
-    dots = "." * (1 + frame % 3)
-    return (
-        f"🤖 LOGIX AI\n"
-        f"{spinner} در حال فکر کردن{dots}\n"
-        f"{bar}\n"
-        f"{phase} · {fa_digits(elapsed)} ثانیه"
-    )
-
-
-async def animate_thinking(message, state: dict) -> None:
-    """پیام وضعیت را با متن انیمیشنی، مرحله فعلی و زمان سپری‌شده به‌روز می‌کند."""
-    frame = 0
-    last_text = ""
-    while not state.get("done"):
-        elapsed = int(time.time() - state["started"])
-        if state.get("streaming") and state.get("stream_text"):
-            text = stream_preview(state["stream_text"])
-        else:
-            text = thinking_frame(frame, state.get("phase", "تحلیل درخواست"), elapsed)
-        if text != last_text:
-            try:
-                await message.edit_text(text, reply_markup=cancel_kb())
-                last_text = text
-            except RetryAfter as exc:
-                await asyncio.sleep(min(exc.retry_after, 5))
-            except (BadRequest, TimedOut, NetworkError):
-                pass
-        frame += 1
-        await asyncio.sleep(1.0)
-
-
-def split_text(text: str, limit: int = 3500) -> list[str]:
-    chunks, current = [], ""
-    for paragraph in text.split("\n"):
-        line = paragraph + "\n"
-        while len(line) > limit:
-            chunks.append(line[:limit])
-            line = line[limit:]
-        if len(current) + len(line) > limit:
-            chunks.append(current.rstrip("\n"))
-            current = line
-        else:
-            current += line
-    if current.strip():
-        chunks.append(current.rstrip("\n"))
-    return chunks or [""]
-
-
-def code_files(blocks: list) -> list[dict]:
-    files, used = [], set()
-    for block in blocks:
-        if isinstance(block, dict):
-            lang, code = block.get("lang", "text"), block.get("code", "")
-            filename = block.get("filename") or LANG_FILES.get(lang, "code.txt")
-        else:
-            lang, code = block
-            filename = LANG_FILES.get(lang, "code.txt")
-        filename = sanitize_filename(filename)
-        base, counter = filename, 2
-        while filename in used:
-            stem, dot, ext = base.rpartition(".")
-            filename = f"{stem}_{counter}{dot}{ext}" if dot else f"{base}_{counter}"
-            counter += 1
-        used.add(filename)
-        files.append({"filename": filename, "lang": lang, "code": code})
-    return files
-
-
-# نگاشت ایمپورت پایتون به نام پکیج در requirements.txt
-PY_PACKAGES = {
-    "telegram": "python-telegram-bot",
-    "aiogram": "aiogram",
-    "telebot": "pyTelegramBotAPI",
-    "pyrogram": "pyrogram",
-    "discord": "discord.py",
-    "flask": "flask",
-    "fastapi": "fastapi",
-    "uvicorn": "uvicorn",
-    "requests": "requests",
-    "httpx": "httpx",
-    "aiohttp": "aiohttp",
-    "openai": "openai",
-    "dotenv": "python-dotenv",
-    "PIL": "Pillow",
-    "cv2": "opencv-python",
-    "numpy": "numpy",
-    "pandas": "pandas",
-    "sqlalchemy": "SQLAlchemy",
-    "pydantic": "pydantic",
-    "bs4": "beautifulsoup4",
-    "selenium": "selenium",
-    "playwright": "playwright",
-    "redis": "redis",
-    "pymongo": "pymongo",
-    "schedule": "schedule",
-    "apscheduler": "APScheduler",
-    "psycopg2": "psycopg2-binary",
-    "mysql": "mysql-connector-python",
-    "cryptography": "cryptography",
-    "jwt": "PyJWT",
-    "yaml": "PyYAML",
-    "lxml": "lxml",
-    "matplotlib": "matplotlib",
-    "sklearn": "scikit-learn",
-    "torch": "torch",
-    "tensorflow": "tensorflow",
-    "groq": "groq",
-    "anthropic": "anthropic",
-    "google": "google-generativeai",
-    "gspread": "gspread",
-    "openpyxl": "openpyxl",
-    "docx": "python-docx",
-    "fitz": "PyMuPDF",
-    "PyPDF2": "PyPDF2",
-    "pypdf": "pypdf",
-    "qrcode": "qrcode[pil]",
-    "stripe": "stripe",
-    "tweepy": "tweepy",
-    "instaloader": "instaloader",
-    "yt_dlp": "yt-dlp",
-}
-PY_STDLIB = {
-    "os",
-    "sys",
-    "re",
-    "json",
-    "time",
-    "datetime",
-    "pathlib",
-    "asyncio",
-    "sqlite3",
-    "io",
-    "math",
-    "random",
-    "logging",
-    "typing",
-    "collections",
-    "itertools",
-    "functools",
-    "hashlib",
-    "base64",
-    "urllib",
-    "http",
-    "socket",
-    "threading",
-    "subprocess",
-    "shutil",
-    "tempfile",
-    "zipfile",
-    "csv",
-    "xml",
-    "html",
-    "string",
-    "textwrap",
-    "dataclasses",
-    "enum",
-    "abc",
-    "contextlib",
-    "traceback",
-    "uuid",
-    "secrets",
-    "statistics",
-    "decimal",
-    "fractions",
-    "operator",
-    "heapq",
-    "bisect",
-    "array",
-    "struct",
-    "codecs",
-    "locale",
-    "calendar",
-    "zoneinfo",
-    "argparse",
-    "configparser",
-    "glob",
-    "fnmatch",
-    "inspect",
-    "ast",
-    "dis",
-    "pprint",
-    "weakref",
-    "gc",
-    "platform",
-    "signal",
-    "atexit",
-    "warnings",
-    "copy",
-    "queue",
-    "multiprocessing",
-    "concurrent",
-    "email",
-    "mimetypes",
-    "webbrowser",
-    "getpass",
-    "pdb",
-    "unittest",
-    "doctest",
-    "tkinter",
-}
-
-
-def detect_requirements(files: list[dict]) -> list[str]:
-    packages = []
-    local_modules = {Path(item["filename"]).stem for item in files}
-    for item in files:
-        if not item["filename"].endswith(".py"):
-            continue
-        for module in re.findall(
-            r"^\s*(?:from|import)\s+([A-Za-z_][A-Za-z0-9_]*)",
-            item["code"],
-            re.MULTILINE,
-        ):
-            if module in PY_STDLIB or module in local_modules:
-                continue
-            package = PY_PACKAGES.get(module, module)
-            if package not in packages:
-                packages.append(package)
-    return packages
-
-
-def ensure_project_files(files: list[dict], title: str) -> list[dict]:
-    """پروژه را کامل می‌کند: requirements.txt و README.md خودکار برای پایتون."""
-    if not files:
-        return files
-    files = [dict(item) for item in files]
-    names = {item["filename"] for item in files}
-    python_files = [item for item in files if item["filename"].endswith(".py")]
-    if python_files:
-        packages = detect_requirements(files)
-        existing = next(
-            (item for item in files if item["filename"] == "requirements.txt"), None
-        )
-        if existing:
-            listed = {
-                line.strip()
-                .split("=")[0]
-                .split(">")[0]
-                .split("<")[0]
-                .split("[")[0]
-                .strip()
-                .lower()
-                for line in existing["code"].splitlines()
-                if line.strip() and not line.strip().startswith("#")
-            }
-            missing = [
-                pkg for pkg in packages if pkg.split("[")[0].lower() not in listed
-            ]
-            if missing:
-                existing["code"] = (
-                    existing["code"].rstrip() + "\n" + "\n".join(missing) + "\n"
-                )
-        else:
-            content = (
-                ("\n".join(packages) + "\n")
-                if packages
-                else "# این پروژه وابستگی خارجی ندارد\n"
-            )
-            files.append(
-                {"filename": "requirements.txt", "lang": "text", "code": content}
-            )
-            names.add("requirements.txt")
-    if len(files) >= 2 and "README.md" not in names:
-        file_lines = "\n".join(f"- `{item['filename']}`" for item in files)
-        main_file = next(
-            (item["filename"] for item in files if item["filename"].endswith(".py")),
-            files[0]["filename"],
-        )
-        install_line = (
-            "pip install -r requirements.txt\n" if "requirements.txt" in names else ""
-        )
-        readme = (
-            f"# {title}\n\n"
-            "این پروژه با LOGIX AI ساخته شده است.\n\n"
-            f"## فایل‌ها\n{file_lines}\n\n"
-            f"## اجرا\n```bash\n{install_line}python {main_file}\n```\n"
-        )
-        files.append({"filename": "README.md", "lang": "markdown", "code": readme})
-    return files
-
-
-def format_answer(text: str) -> str:
-    """مارک‌داون خام مدل را به متن زیبا و مرتب تلگرامی تبدیل می‌کند."""
-    parts = re.split(r"(```.*?```)", text, flags=re.DOTALL)
-    cleaned = []
-    for part in parts:
-        if part.startswith("```"):
-            cleaned.append(part)
-            continue
-        part = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r"🌐 \1 (\2)", part)
-        part = re.sub(r"\*\*([^*]+)\*\*", r"\1", part)
-        part = re.sub(r"(?<!\*)\*([^\n*]+)\*(?!\*)", r"\1", part)
-        part = re.sub(r"^#{1,6}\s+", "🔹 ", part, flags=re.MULTILINE)
-        part = re.sub(r"^\s*[-*]\s+", "• ", part, flags=re.MULTILINE)
-        part = re.sub(r"\n{3,}", "\n\n", part)
-        cleaned.append(part)
-    return "".join(cleaned).strip()
-
-
-async def deliver_answer(
-    chat,
-    answer: str,
-    test_report: str,
-    project_id: int | None = None,
-    files: list[dict] | None = None,
-    notice: str = "",
-) -> None:
-    """توضیحات متنی و کدها به صورت فایل ارسال می‌شوند."""
-    if files is None:
-        files = code_files(extract_named_blocks(answer))
-    explanation = CODE_BLOCK_RE.sub(
-        "📄 کد در فایل زیر ارسال شد.", format_answer(answer)
-    ).strip()
-    explanation = re.sub(r"\n{3,}", "\n\n", explanation)
-    if notice:
-        explanation = notice + ("\n\n" + explanation if explanation else "")
-
-    chunks = split_text(explanation) if explanation else []
-    for chunk in chunks:
-        await chat.send_message(chunk)
-
-    for item in files:
-        await chat.send_document(
-            document=io.BytesIO(item["code"].encode("utf-8")),
-            filename=item["filename"],
-            caption=f"💻 {item['filename']} | زبان: {item['lang']}",
-        )
-
-    if test_report:
-        for chunk in split_text(test_report):
-            await chat.send_message(chunk)
-
-    if get_setting("voice_reply") == "on" and explanation:
-        try:
-            voice = await text_to_voice(explanation)
-            await chat.send_voice(io.BytesIO(voice))
-        except Exception:
-            logger.exception("Voice reply failed")
-
-    if not chunks and not files and not test_report:
-        await chat.send_message(answer[:3500])
-
-
-async def process_ai_request(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-    user_prompt: str,
-    mode: str,
-    image_data_uri: str | None = None,
-    pre_test_report: str = "",
-    project_title: str | None = None,
-    history_prompt: str | None = None,
-    parent_project_id: int | None = None,
-) -> None:
-    """خط لوله اصلی: فکر کردن ← پاسخ مدل ← تست کد ← رفع خودکار باگ ← ارسال"""
-    chat = update.effective_chat
-    user_id = update.effective_user.id
-
-    model = active_model()
-    if model is None:
-        text = (
-            "⚠️ هنوز هیچ مدلی به ربات اضافه نشده است.\n\n"
-            "از پنل مدیریت، مدل خودت را با کلید API اضافه کن تا LOGIX AI شروع به کار کند."
-        )
-        if pre_test_report:
-            text = pre_test_report + "\n\n" + text
-        await chat.send_message(
-            text,
-            reply_markup=InlineKeyboardMarkup(
-                [
-                    [btn("👑 رفتن به پنل مدیریت", "admin", "success")],
-                    [btn("🏠 منوی اصلی", "menu", "primary")],
-                ]
-            ),
-        )
-        return
-
-    if (
-        context.user_data.get("active_task")
-        and not context.user_data["active_task"].done()
-    ):
-        await chat.send_message(
-            "⏳ یک درخواست در حال انجام است؛ صبر کن یا آن را لغو کن.",
-            reply_markup=cancel_kb(),
-        )
-        return
-
-    status = await chat.send_message(
-        thinking_frame(0, "تحلیل درخواست", 0),
-        reply_markup=cancel_kb(),
-    )
-    state = {"started": time.time(), "phase": "تحلیل درخواست", "done": False}
-    animator = asyncio.create_task(animate_thinking(status, state))
-
-    async def work() -> str:
-        history = load_history(user_id)
-        system = (
-            SYSTEM_PROMPT
-            + f"\nحالت فعلی: {MODE_TITLES.get(mode, mode)}\n"
-            + MODE_INSTRUCTIONS.get(mode, "")
-        )
-        profile = get_setting("user_profile")
-        if profile:
-            system += f"\n\nشناخت تو از کاربر (سبک و سلیقه‌اش را رعایت کن):\n{profile}"
-        summary = get_setting("chat_summary")
-        if summary:
-            system += f"\n\nخلاصه گفتگوهای قبلی:\n{summary}"
-        memories = list_memories()
-        if memories:
-            system += "\n\nحافظه بلندمدت کاربر (همیشه رعایت کن):\n" + "\n".join(
-                f"- {m['text']}" for m in memories
-            )
-        if pre_test_report:
-            system += f"\n\nنتیجه تست خودکار کد کاربر:\n{pre_test_report}"
-        if image_data_uri:
-            user_content = [
-                {"type": "text", "text": user_prompt},
-                {"type": "image_url", "image_url": {"url": image_data_uri}},
-            ]
-        else:
-            user_content = user_prompt
-        messages = (
-            [{"role": "system", "content": system}]
-            + history
-            + [{"role": "user", "content": user_content}]
-        )
-
-        def on_delta(text: str) -> None:
-            state["stream_text"] = text
-            state["streaming"] = True
-
-        async def ask(msgs: list[dict], kind: str) -> str:
-            """پاسخ زنده با مدل فعال؛ اگر خطا داد، خودکار مدل بعدی امتحان می‌شود."""
-            errors: list[tuple[str, str]] = []
-            for candidate in model_order():
-                usage: dict = {}
-                started = time.time()
-                state["stream_text"] = ""
-                state["streaming"] = False
-                state["phase"] = f"نوشتن پاسخ با مدل {candidate['name']}"
-                try:
-                    try:
-                        result = await call_ai_stream(
-                            candidate, msgs, on_delta=on_delta, usage_out=usage
-                        )
-                    except AIError as stream_exc:
-                        # اگر سرویس استریم را پشتیبانی نکند، همان مدل معمولی جواب می‌دهد
-                        if stream_exc.status in (
-                            400,
-                            404,
-                            405,
-                            409,
-                            422,
-                            501,
-                        ) and not state.get("stream_text"):
-                            result = await call_ai(candidate, msgs, usage_out=usage)
-                        else:
-                            raise
-                except AIError as exc:
-                    record_usage(
-                        candidate,
-                        kind,
-                        False,
-                        usage,
-                        int((time.time() - started) * 1000),
-                    )
-                    if not errors:
-                        state["first_error_status"] = exc.status
-                    errors.append((candidate["name"], str(exc)))
-                    state["streaming"] = False
-                    state["stream_text"] = ""
-                    continue
-                record_usage(
-                    candidate, kind, True, usage, int((time.time() - started) * 1000)
-                )
-                state["streaming"] = False
-                state["stream_text"] = ""
-                state["used_model"] = candidate
-                if errors:
-                    # فقط خطای دائمی (کلید/مدل اشتباه) مدل فعال را عوض می‌کند؛
-                    # خطای موقت مثل محدودیت لحظه‌ای مدل فعال را نگه می‌دارد.
-                    if state.get("first_error_status") in (400, 401, 403, 404):
-                        activate_model(candidate["id"])
-                        state["notice"] = (
-                            f"🔄 مدل «{errors[0][0]}» خطا داد؛ پاسخ با مدل "
-                            f"«{candidate['name']}» گرفته شد و همین مدل فعال شد."
-                        )
-                    else:
-                        state["notice"] = (
-                            f"🔄 مدل «{errors[0][0]}» موقتاً خطا داد؛ پاسخ با مدل "
-                            f"«{candidate['name']}» گرفته شد."
-                        )
-                return result
-            detail = "\n".join(f"• {name}: {err}" for name, err in errors)
-            raise AIError(f"همه مدل‌ها خطا دادند:\n{detail}")
-
-        cacheable = (
-            mode == "chat"
-            and not image_data_uri
-            and not pre_test_report
-            and len(user_prompt) < 500
-        )
-        key = cache_key(mode, user_prompt) if cacheable else ""
-        answer = cache_get(key) if key else ""
-        if answer:
-            state["phase"] = "⚡ پاسخ آماده از حافظه سریع"
-        else:
-            answer = await ask(messages, "chat")
-
-        # تست خودکار کد و رفع خودکار باگ (حداکثر ۲ بار)
-        for attempt in range(3):
-            blocks = extract_code_blocks(answer)
-            if not blocks:
-                break
-            state["phase"] = "🧪 تست خودکار کد نوشته‌شده"
-            ok, report = await asyncio.to_thread(test_all_blocks, blocks)
-            if ok or attempt == 2:
-                state["test_report"] = report
-                break
-            state["phase"] = f"🔧 باگ پیدا شد؛ در حال اصلاح (تلاش {attempt + 1})"
-            fix_messages = messages + [
-                {"role": "assistant", "content": answer},
-                {
-                    "role": "user",
-                    "content": "کدی که نوشتی در تست خودکار خطا داد:\n"
-                    f"{report}\n\n"
-                    "باگ را اصلاح کن و پاسخ کامل را دوباره بده؛ "
-                    "کد اصلاح‌شده حتماً داخل بلوک کد با نام زبان باشد.",
-                },
-            ]
-            answer = await ask(fix_messages, "fix")
-        return answer
-
-    task = asyncio.create_task(work())
-    context.user_data["active_task"] = task
-    try:
-        await chat.send_action(ChatAction.TYPING)
-        answer = await task
-    except asyncio.CancelledError:
-        state["done"] = True
-        animator.cancel()
-        await asyncio.gather(animator, return_exceptions=True)
-        try:
-            await status.edit_text("❌ درخواست لغو شد.", reply_markup=back_kb())
-        except TelegramError:
-            pass
-        return
-    except Exception as exc:
-        if not isinstance(exc, AIError):
-            logger.exception("AI request failed")
-            exc = AIError("یک خطای پیش‌بینی‌نشده رخ داد؛ دوباره تلاش کن.")
-        state["done"] = True
-        animator.cancel()
-        await asyncio.gather(animator, return_exceptions=True)
-        try:
-            await status.edit_text(
-                f"❌ {str(exc)[:3000]}",
-                reply_markup=InlineKeyboardMarkup(
-                    [
-                        [btn("🤖 بررسی مدل‌ها", "models", "primary")],
-                        [btn("🏠 منوی اصلی", "menu", "success")],
-                    ]
-                ),
-            )
-        except TelegramError:
-            pass
-        return
-    finally:
-        if context.user_data.get("active_task") is task:
-            context.user_data.pop("active_task", None)
-
-    state["done"] = True
-    animator.cancel()
-    await asyncio.gather(animator, return_exceptions=True)
-    try:
-        await status.delete()
-    except TelegramError:
-        pass
-
-    bump_stat("total_requests")
-    save_history(user_id, "user", history_prompt or user_prompt)
-    save_history(user_id, "assistant", answer)
-    context.user_data["last_answer"] = answer
-    context.user_data["last_mode"] = mode
-    title = project_title or make_project_title(history_prompt or user_prompt, mode)
-    context.user_data["last_title"] = title
-    used_model = state.get("used_model") or model
-    files = code_files(extract_named_blocks(answer))
-    if files and (mode in ("write", "debug", "file") or len(files) >= 2):
-        files = ensure_project_files(files, title)
-    project_id = save_project(
-        title,
-        mode,
-        history_prompt or user_prompt,
-        answer,
-        files,
-        state.get("test_report", ""),
-        used_model["name"],
-        parent_id=parent_project_id,
-    )
-    if mode == "chat" and len(history_prompt or user_prompt) < 500:
-        cache_put(cache_key(mode, history_prompt or user_prompt), answer)
-    asyncio.create_task(summarize_history(user_id))
-    await deliver_answer(
-        chat,
-        answer,
-        state.get("test_report", ""),
-        project_id,
-        files=files,
-        notice=state.get("notice", ""),
-    )
-
-
-# ============================================================
-# منوها و پنل مدیریت
-# ============================================================
-async def show_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    context.user_data.pop("flow", None)
-    if update.callback_query:
-        await update.callback_query.edit_message_text(
-            welcome_text(), reply_markup=main_menu_kb()
-        )
-    else:
-        await update.effective_message.reply_text(
-            welcome_text(), reply_markup=main_menu_kb()
-        )
-
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_admin(update):
-        return await deny(update)
-    await show_menu(update, context)
-
-
-def admin_text() -> str:
-    models = list_models()
-    model = active_model()
-    uptime_min = int((time.time() - START_TIME) // 60)
-    db_size = (
-        human_size(Path(DB_PATH).stat().st_size) if Path(DB_PATH).exists() else "—"
-    )
-    broken = [m for m in models if not m.get("api_key")]
-    warning = (
-        f"⚠️ کلید API تعداد {len(broken)} مدل خوانده نمی‌شود؛ "
-        "از لیست مدل‌ها، ویرایش مدل، کلیدشان را دوباره وارد کن.\n\n"
-        if broken
-        else ""
-    )
-    today = usage_summary()["today"]
-    return (
-        "👑 پنل مدیریت LOGIX AI\n"
-        "━━━━━━━━━━━━━━\n"
-        + warning
-        + f"🤖 مدل فعال: {model['name'] if model else '—'}\n"
-        f"📦 مدل‌ها: {fa_digits(len(models))}  |  "
-        f"📁 پروژه‌ها: {fa_digits(len(list_projects(1000)))}\n"
-        f"📅 امروز: {fa_digits(today['req'])} درخواست  |  "
-        f"🔢 {fmt_number(today['tokens'])} توکن\n"
-        f"💾 دیتابیس: {db_size}  |  آخرین بکاپ: {get_setting('last_backup') or '—'}\n"
-        f"⏱ روشن از {fa_digits(uptime_min)} دقیقه پیش\n\n"
-        "👇 انتخاب کن"
-    )
-
-
-def admin_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [
-            [
-                btn("➕ افزودن مدل جدید", "model:add", "success"),
-                btn("🤖 مدل‌های من", "models", "primary"),
-            ],
-            [
-                btn("🧪 تست مدل فعال", "model:test_active", "primary"),
-                btn("🗑 حذف مدل", "model:delete_list", "danger"),
-            ],
-            [
-                btn("📊 آمار مصرف", "stats", "success"),
-                btn("📁 پروژه‌های من", "projects", "primary"),
-            ],
-            [
-                btn(
-                    "🔔 نگهبان مدل‌ها: "
-                    + ("روشن ✅" if get_setting("watchdog") != "off" else "خاموش ⛔"),
-                    "watchdog:toggle",
-                    "success",
-                ),
-                btn("🎨 مدل ساخت عکس", "imagegen:model", "primary"),
-            ],
-            [
-                btn("💾 گرفتن بکاپ", "backup", "success"),
-                btn("📥 افزودن بکاپ", "backup:restore_start", "primary"),
-            ],
-            [
-                btn("🩺 سلامت ربات", "health", "primary"),
-                btn(
-                    "💾 بکاپ خودکار: "
-                    + ("روشن ✅" if get_setting("auto_backup") == "on" else "خاموش"),
-                    "autobackup:toggle",
-                    "success",
-                ),
-            ],
-            [
-                btn("📈 داشبورد مصرف", "dashboard", "success"),
-                btn("🧹 پاک‌سازی کش", "cache:clear", "danger"),
-            ],
-            [btn("🏠 منوی اصلی", "menu", "primary")],
-        ]
-    )
-
-
-def dashboard_text() -> str:
-    """داشبورد حرفه‌ای مصرف ۷ روز اخیر با نمودار متنی."""
-    with db() as conn:
-        rows = conn.execute(
-            "SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS req, "
-            "COALESCE(SUM(total_tokens), 0) AS tokens, "
-            "COALESCE(SUM(success), 0) AS ok "
-            "FROM usage_log GROUP BY day ORDER BY day DESC LIMIT 7"
-        ).fetchall()
-    lines = ["📈 داشبورد مصرف LOGIX AI", "━━━━━━━━━━━━━━", "📅 ۷ روز اخیر"]
-    if not rows:
-        lines.append("هنوز درخواستی ثبت نشده است.")
-    else:
-        max_req = max(row["req"] for row in rows) or 1
-        for row in reversed(rows):
-            bar = "▰" * max(1, round(row["req"] / max_req * 10))
-            bar += "▱" * (10 - len(bar))
-            lines.append(
-                f"{row['day']}  {bar}  {fa_digits(row['req'])} درخواست"
-                f"  |  🔢 {fmt_number(row['tokens'])}"
-            )
-    summary = usage_summary()
-    total = summary["total"]
-    rate = round(total["ok"] / total["req"] * 100) if total["req"] else 0
-    lines += [
-        "",
-        "🏆 بهترین مدل‌ها",
-        "━━━━━━━━━━━━━━",
-    ]
-    medals = ["🥇", "🥈", "🥉"]
-    for i, row in enumerate(summary["per_model"][:3]):
-        lines.append(
-            f"{medals[i]} {row['model_name']} — {fa_digits(row['req'])} درخواست"
-        )
-    lines += [
-        "",
-        f"🎯 نرخ موفقیت کلی: {fa_digits(rate)}٪",
-        f"💬 مجموع درخواست‌ها: {fmt_number(total['req'])}",
-        f"🔢 مجموع توکن‌ها: {fmt_number(total['tokens'])}",
-    ]
-    return "\n".join(lines)
-
-
-def models_kb(action: str = "view") -> InlineKeyboardMarkup:
-    rows = []
-    for model in list_models():
-        mark = "✅ " if model["is_active"] else "▫️ "
-        style = "success" if model["is_active"] else "primary"
-        if action == "delete":
-            rows.append(
-                [btn(f"🗑 {model['name']}", f"model:delete:{model['id']}", "danger")]
-            )
-        else:
-            rows.append(
-                [
-                    btn(
-                        f"{mark}{model['name']} | {model['model_id']}",
-                        f"model:view:{model['id']}",
-                        style,
-                    )
-                ]
-            )
-    rows.append([btn("➕ افزودن مدل جدید", "model:add", "success")])
-    rows.append(
-        [
-            btn("👑 پنل مدیریت", "admin", "primary"),
-            btn("🏠 منوی اصلی", "menu", "primary"),
-        ]
-    )
-    return InlineKeyboardMarkup(rows)
-
-
-def model_detail_text(model) -> str:
-    usage = model_usage(model)
-    usage_line = (
-        f"📊 مصرف: {fmt_number(usage['req'])} درخواست،"
-        f" {fmt_number(usage['tokens'])} توکن\n"
-    )
-    return (
-        f"🤖 {model['name']}\n"
-        "━━━━━━━━━━━━━━\n"
-        f"🏢 سرویس: {model['provider']}\n"
-        f"🧩 نام مدل: {model['model_id']}\n"
-        f"🌐 آدرس API:\n{model['base_url']}\n"
-        f"🔑 کلید API: {mask_key(model['api_key']) if model.get('api_key') else '⚠️ خوانده نمی‌شود؛ از ویرایش مدل دوباره واردش کن'}\n"
-        f"🌡️ دمای پاسخ: {model_temperature(model):g} | "
-        f"🔢 حداکثر توکن پاسخ: {model_max_tokens(model)}\n"
-        f"🎨 ساخت عکس: {'✅ بله، این مدل عکس می‌سازد' if is_image_model_entry({'id': model['model_id']}) else '▫️ نه، مدل متنی است'}\n"
-        f"📅 تاریخ افزودن: {model['created_at']}\n"
-        + usage_line
-        + f"وضعیت: {'✅ مدل فعال' if model['is_active'] else '▫️ غیرفعال'}"
-    )
-
-
-def model_detail_kb(model_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [
-            [
-                btn("✏️ ویرایش مدل", f"model:edit:{model_id}", "success"),
-                btn("🧪 تست این مدل", f"model:test:{model_id}", "primary"),
-            ],
-            [btn("✅ فعال‌کردن این مدل", f"model:activate:{model_id}", "success")],
-            [
-                btn("🗑 حذف مدل", f"model:delete:{model_id}", "danger"),
-                btn("📋 همه مدل‌ها", "models", "primary"),
-            ],
-            [btn("🏠 منوی اصلی", "menu", "primary")],
-        ]
-    )
-
-
-EDIT_FIELD_INFO = {
-    "name": ("🏷️ اسم نمایشی مدل", "اسم جدید مدل را بنویس و بفرست.\nمثال: مدل اصلی من"),
-    "model_id": (
-        "🧩 نام دقیق مدل",
-        (
-            "نام دقیق مدل را همان‌طور که سایت داده بفرست (بدون فاصله).\n"
-            "مثال: gpt-4o-mini یا deepseek-v4.1-flash-free"
-        ),
-    ),
-    "provider": ("🏢 سرویس‌دهنده", ""),
-    "base_url": (
-        "🌐 آدرس API",
-        "آدرس جدید API را بفرست (Base URL).\nمثال: https://api.example.com/v1",
-    ),
-    "api_key": (
-        "🔑 کلید API",
-        (
-            "کلید API جدید را بفرست.\n"
-            "🔒 پیام حاوی کلید بلافاصله از چت پاک می‌شود و کلید رمزنگاری‌شده ذخیره می‌شود."
-        ),
-    ),
-    "temperature": (
-        "🌡️ دمای پاسخ",
-        (
-            "دمای پاسخ را با عددی بین ۰ تا ۲ بفرست.\n"
-            "۰ یعنی دقیق و ثابت، ۰٫۳ یعنی متعادل (پیشنهادی برای کد)، "
-            "۱ به بالا یعنی خلاقانه‌تر و نامنظم‌تر."
-        ),
-    ),
-    "max_tokens": (
-        "🔢 حداکثر توکن پاسخ",
-        (
-            "حداکثر توکن پاسخ را با عددی بین ۲۵۶ تا ۶۵۵۳۶ بفرست.\n"
-            "عدد بزرگ‌تر یعنی پاسخ‌های طولانی‌تر؛ ۸۱۹۲ برای کدنویسی مناسب است."
-        ),
-    ),
-}
-
-
-def edit_model_text(model) -> str:
-    return (
-        f"✏️ ویرایش مدل «{model['name']}»\n"
-        "━━━━━━━━━━━━━━\n"
-        f"🏷️ اسم نمایشی: {model['name']}\n"
-        f"🧩 نام دقیق مدل: {model['model_id']}\n"
-        f"🏢 سرویس‌دهنده: {model['provider']}\n"
-        f"🌐 آدرس API:\n{model['base_url']}\n"
-        f"🔑 کلید API: {mask_key(model['api_key'])}\n"
-        f"🌡️ دمای پاسخ: {model_temperature(model):g}\n"
-        f"🔢 حداکثر توکن پاسخ: {model_max_tokens(model)}\n\n"
-        "کدام بخش را می‌خواهی تغییر بدهی؟ 👇"
-    )
-
-
-def edit_model_kb(model_id: int) -> InlineKeyboardMarkup:
-    rows = []
-    fields = list(EDIT_FIELD_INFO.items())
-    for index in range(0, len(fields), 2):
-        rows.append(
-            [
-                btn(label, f"model:editfield:{model_id}:{field}", "primary")
-                for field, (label, _prompt) in fields[index : index + 2]
-            ]
-        )
-    rows.append(
-        [
-            btn("🧪 تست مدل", f"model:test:{model_id}", "success"),
-            btn("↩️ برگشت به مدل", f"model:view:{model_id}", "primary"),
-        ]
-    )
-    rows.append([btn("🏠 منوی اصلی", "menu", "primary")])
-    return InlineKeyboardMarkup(rows)
-
-
-async def start_add_model(query, context: ContextTypes.DEFAULT_TYPE) -> None:
-    rows, row = [], []
-    for key, (name, _url) in PROVIDERS.items():
-        row.append(
-            btn(name, f"provider:{key}", "success" if key == "custom" else "primary")
-        )
-        if len(row) == 2:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
-    rows.append([btn("❌ انصراف", "admin", "danger")])
-    context.user_data["flow"] = {"step": "provider"}
-    await query.edit_message_text(
-        "➕ افزودن مدل جدید\n"
-        "━━━━━━━━━━━━━━\n"
-        "مدل را از کدام سایت گرفته‌ای؟\n"
-        "اگر سایتت در لیست نیست، «سایت دیگر» را بزن و آدرس API را خودت وارد کن.",
-        reply_markup=InlineKeyboardMarkup(rows),
-    )
-
-
-async def finish_add_model(
-    update: Update, context: ContextTypes.DEFAULT_TYPE, save_anyway: bool = False
-) -> None:
-    flow = context.user_data.get("flow", {})
-    pending = flow.get("pending", {})
-    chat = update.effective_chat
-    status = await chat.send_message("🧪 در حال تست مدل جدید...")
-    model_dict = {
-        "name": pending["name"],
-        "provider": pending["provider"],
-        "base_url": pending["base_url"],
-        "api_key": pending["api_key"],
-        "model_id": pending["model_id"],
-    }
-    ok, report = await test_model_connection(model_dict)
-    if not ok and not save_anyway:
-        flow["step"] = "confirm_save"
-        try:
-            await status.edit_text(
-                report + "\n\nبا این حال مدل ذخیره شود؟",
-                link_preview_options=NO_PREVIEW,
-                reply_markup=InlineKeyboardMarkup(
-                    [
-                        [
-                            btn("🔁 تست دوباره", "model:retest_pending", "primary"),
-                            btn("💾 ذخیره بدون تست", "model:save_pending", "success"),
-                        ],
-                        [btn("❌ انصراف", "admin", "danger")],
-                    ]
-                ),
-            )
-        except TelegramError:
-            pass
-        return
-    model_id = add_model(**model_dict)
-    context.user_data.pop("flow", None)
-    model = get_model(model_id)
-    text = f"🎉 مدل «{model['name']}» اضافه شد.\n\n{report}\n\n" + (
-        "این مدل الان فعال است و آماده کدنویسی است ✅"
-        if model["is_active"]
-        else "برای استفاده، آن را فعال کن 👇"
-    )
-    try:
-        await status.edit_text(text, reply_markup=model_detail_kb(model_id))
-    except TelegramError:
-        await chat.send_message(text, reply_markup=model_detail_kb(model_id))
-
-
-def fmt_number(value: int) -> str:
-    return f"{int(value or 0):,}".replace(",", "٬")
-
-
-def _usage_bar(value: int, maximum: int, width: int = 10) -> str:
-    """نوار مصرف رنگی متناسب با بیشترین مقدار."""
-    if maximum <= 0:
-        return "⬜" * width
-    filled = max(1, round(value / maximum * width)) if value else 0
-    return "🟪" * filled + "⬜" * (width - filled)
-
-
-def stats_text() -> str:
-    summary = usage_summary()
-    total, today = summary["total"], summary["today"]
-    req, ok = total["req"], total["ok"]
-    success_rate = round(ok / req * 100) if req else 0
-    avg_tokens = round(total["tokens"] / req) if req else 0
-    avg_seconds = (total["avg_ms"] or 0) / 1000
-    lines = [
-        "📊 آمار مصرف LOGIX AI",
-        "━━━━━━━━━━━━━━━━",
-        "🌐 کلی",
-        (
-            f"💬 درخواست‌ها: {fmt_number(req)}  |  ✅ موفق: {fmt_number(ok)}"
-            f"  |  ❌ ناموفق: {fmt_number(req - ok)}"
-        ),
-        (
-            f"🎯 نرخ موفقیت: {fa_digits(success_rate)}٪"
-            f"  |  ⚡ میانگین پاسخ: {fa_digits(f'{avg_seconds:.1f}')} ثانیه"
-        ),
-        "",
-        "🔢 توکن‌ها",
-        f"🧮 مجموع: {fmt_number(total['tokens'])} توکن",
-        f"📥 ورودی: {fmt_number(total['pt'])}  |  📤 خروجی: {fmt_number(total['ct'])}",
-        f"📈 میانگین هر درخواست: {fmt_number(avg_tokens)} توکن",
-        "",
-        "📅 امروز",
-        (
-            f"💬 {fmt_number(today['req'])} درخواست"
-            f" (✅ {fmt_number(today['ok'])})"
-            f"  |  🔢 {fmt_number(today['tokens'])} توکن"
-        ),
-        "",
-    ]
-    if summary["per_model"]:
-        lines.append("🏆 مصرف هر مدل")
-        lines.append("━━━━━━━━━━━━━━━━")
-        max_tokens = max(row["tokens"] for row in summary["per_model"])
-        medals = ["🥇", "🥈", "🥉"]
-        for i, row in enumerate(summary["per_model"]):
-            medal = medals[i] if i < len(medals) else "▫️"
-            lines.append(f"{medal} {row['model_name']}")
-            lines.append(f"   {_usage_bar(row['tokens'], max_tokens)}")
-            token_line = (
-                f"🔢 {fmt_number(row['tokens'])} توکن"
-                f" (📥 {fmt_number(row['pt'])} | 📤 {fmt_number(row['ct'])})"
-                if row["tokens"]
-                else "🔢 توکن ثبت نشده"
-            )
-            lines.append(
-                f"   💬 {fmt_number(row['req'])} درخواست"
-                f" (✅ {fmt_number(row['ok'])})  |  {token_line}"
-            )
-            lines.append(f"   🕐 آخرین استفاده: {row['last_used'] or '—'}")
-            lines.append("")
-    else:
-        lines.append("هنوز درخواستی ثبت نشده است؛ آمار از این نسخه به بعد ثبت می‌شود.")
-        lines.append("")
-    lines.append(
-        "ℹ️ بعضی سرویس‌ها تعداد توکن را گزارش نمی‌کنند؛"
-        " در آن صورت فقط تعداد درخواست شمرده می‌شود."
-    )
-    return "\n".join(lines)
-
-
-def projects_text() -> str:
-    projects = list_projects()
-    if not projects:
-        return (
-            "📁 پروژه‌های من\n━━━━━━━━━━━━━━\n"
-            "هنوز پروژه‌ای ذخیره نشده است.\n"
-            "هر کدی که برایت بنویسم، خودکار اینجا ذخیره می‌شود."
-        )
-    return (
-        "📁 پروژه‌های من\n━━━━━━━━━━━━━━\n"
-        f"{len(projects)} پروژه آخر تو اینجاست؛ روی هرکدام بزن تا دانلودش کنی 👇"
-    )
-
-
-def projects_kb() -> InlineKeyboardMarkup:
-    rows = []
-    for project in list_projects():
-        label = f"📄 {project['title'][:36]}"
-        if project["versions_count"] > 1:
-            label += f" · نسخه {project['latest_version']}"
-        rows.append([btn(label, f"project:view:{project['latest_id']}", "primary")])
-    rows.append([btn("🏠 منوی اصلی", "menu", "success")])
-    return InlineKeyboardMarkup(rows)
-
-
-def project_detail_text(project) -> str:
-    files = project_files(project)
-    file_lines = "\n".join(
-        f"• {item.get('filename')} ({item.get('lang')})" for item in files
-    )
-    return (
-        f"📁 {project['title']}\n"
-        "━━━━━━━━━━━━━━\n"
-        f"📅 تاریخ: {project['created_at']}\n"
-        f"🤖 مدل: {project['model_name'] or '—'}\n"
-        f"🧩 حالت: {MODE_TITLES.get(project['mode'], project['mode'])}\n"
-        f"🗂 نسخه: {project['version']} از "
-        f"{len(project_versions(project_root_id(project)))}\n\n"
-        f"📄 فایل‌ها:\n{file_lines}"
-    )
-
-
-def project_detail_kb(project_id: int) -> InlineKeyboardMarkup:
-    project = get_project(project_id)
-    versions_row = []
-    if project and len(project_versions(project_root_id(project))) > 1:
-        versions_row = [
-            [
-                btn(
-                    "🗂 نسخه‌های این پروژه",
-                    f"project:versions:{project_root_id(project)}",
-                    "success",
-                )
-            ]
-        ]
-    return InlineKeyboardMarkup(
-        versions_row
-        + [
-            [
-                btn("📥 دانلود فایل‌ها", f"project:download:{project_id}", "success"),
-                btn("🗜 دانلود زیپ", f"project:zip:{project_id}", "primary"),
-            ],
-            [btn("✏️ ویرایش این پروژه", f"project:edit:{project_id}", "success")],
-            [
-                btn("🚀 آماده‌سازی انتشار", f"project:deploy:{project_id}", "success"),
-                btn("🐙 ارسال به GitHub", f"project:github:{project_id}", "primary"),
-            ],
-            [
-                btn("🗑 حذف پروژه", f"project:delete:{project_id}", "danger"),
-                btn("📁 همه پروژه‌ها", "projects", "primary"),
-            ],
-            [btn("🏠 منوی اصلی", "menu", "primary")],
-        ]
-    )
-
-
-# ============================================================
-# قالب‌های آماده ربات (سؤال‌های دکمه‌ای، بعد ساخت پروژه کامل)
-# هر سؤال: (کلید، برچسب خلاصه، متن سؤال، گزینه‌ها یا None برای متن آزاد)
-# ============================================================
-TEMPLATES = {
-    "shop": {
-        "title": "🛒 ربات فروشگاهی",
-        "desc": "فروش محصول با سبد خرید، پرداخت و پنل مدیریت",
-        "features": (
-            "لیست دسته‌بندی و محصولات با عکس و قیمت، سبد خرید، ثبت سفارش با "
-            "نام و شماره تماس و آدرس، ارسال سفارش برای مدیر، پنل مدیریت برای "
-            "افزودن و حذف و ویرایش محصول و دیدن سفارش‌ها، دیتابیس SQLite خودکار"
-        ),
-        "questions": [
-            ("name", "اسم فروشگاه", "اسم فروشگاهت چیست؟ همان را بنویس و بفرست.", None),
-            (
-                "payment",
-                "روش پرداخت",
-                "پرداخت چطور باشد؟",
-                ["💳 کارت‌به‌کارت", "🏦 درگاه پرداخت زرین‌پال", "🔀 هر دو روش"],
-            ),
-            (
-                "product_type",
-                "نوع محصول",
-                "چه محصولی می‌فروشی؟",
-                ["📦 محصول فیزیکی", "💾 محصول دیجیتال", "🔀 هر دو"],
-            ),
-            (
-                "forced_join",
-                "عضویت اجباری",
-                "عضویت اجباری در کانال داشته باشد؟",
-                ["✅ بله", "❌ نه"],
-            ),
-            (
-                "admin_panel",
-                "پنل مدیریت",
-                "پنل مدیریت برای اضافه‌کردن محصول داشته باشد؟",
-                ["✅ بله", "❌ نه، محصولات داخل کد ثابت باشند"],
-            ),
-        ],
-    },
-    "group": {
-        "title": "👥 ربات مدیریت گروه",
-        "desc": "ضد اسپم، خوش‌آمد، اخطار و بن خودکار",
-        "features": (
-            "حذف خودکار لینک و تبلیغ و فحش، خوش‌آمدگویی به عضو جدید، سیستم "
-            "اخطار و بن بعد از ۳ اخطار، سکوت‌کردن کاربر (میوت)، دستورهای "
-            "مدیر گروه برای بن و آن‌بن و حذف پیام، آمار گروه، دیتابیس SQLite خودکار"
-        ),
-        "questions": [
-            (
-                "name",
-                "اسم ربات",
-                "اسم ربات مدیریت گروهت چیست؟ همان را بنویس و بفرست.",
-                None,
-            ),
-            (
-                "anti_spam",
-                "ضد اسپم",
-                "حذف خودکار لینک و تبلیغ داشته باشد؟",
-                ["✅ بله", "❌ نه"],
-            ),
-            (
-                "welcome",
-                "خوش‌آمدگویی",
-                "به عضو جدید پیام خوش‌آمد بفرستد؟",
-                ["✅ بله", "❌ نه"],
-            ),
-            (
-                "warn_system",
-                "سیستم اخطار",
-                "سیستم اخطار و بن خودکار داشته باشد؟",
-                ["✅ بله، بعد از ۳ اخطار بن شود", "❌ نه"],
-            ),
-            (
-                "captcha",
-                "تأیید عضو جدید",
-                "عضو جدید اول با دکمه تأیید کند که ربات نیست؟",
-                ["✅ بله", "❌ نه"],
-            ),
-        ],
-    },
-    "downloader": {
-        "title": "⬇️ ربات دانلودر",
-        "desc": "دانلود ویدیو و عکس از شبکه‌های اجتماعی با لینک",
-        "features": (
-            "کاربر لینک می‌فرستد و ربات فایل را دانلود و ارسال می‌کند، نمایش "
-            "حجم و کیفیت، مدیریت خطای لینک خراب، محدودیت حجم فایل تلگرام، "
-            "آمار دانلودها برای مدیر، دیتابیس SQLite خودکار"
-        ),
-        "questions": [
-            (
-                "name",
-                "اسم ربات",
-                "اسم ربات دانلودرت چیست؟ همان را بنویس و بفرست.",
-                None,
-            ),
-            (
-                "sources",
-                "منبع دانلود",
-                "از کجا دانلود کند؟",
-                ["📸 اینستاگرام", "▶️ یوتیوب", "🌐 همه (اینستاگرام، یوتیوب، تیک‌تاک)"],
-            ),
-            (
-                "quality",
-                "کیفیت",
-                "انتخاب کیفیت ویدیو داشته باشد؟",
-                ["✅ بله، کاربر انتخاب کند", "❌ نه، بهترین کیفیت خودکار"],
-            ),
-            (
-                "forced_join",
-                "عضویت اجباری",
-                "عضویت اجباری در کانال داشته باشد؟",
-                ["✅ بله", "❌ نه"],
-            ),
-        ],
-    },
-    "channel": {
-        "title": "📢 ربات کانال و پست خودکار",
-        "desc": "ساخت و زمان‌بندی پست برای کانال تلگرام",
-        "features": (
-            "مدیر متن و عکس را برای ربات می‌فرستد و ربات آن را با قالب زیبا "
-            "در کانال منتشر می‌کند، پیش‌نمایش قبل از ارسال، زمان‌بندی پست برای "
-            "ساعت مشخص، امضای ثابت زیر پست‌ها، صف پست‌های در انتظار، "
-            "دیتابیس SQLite خودکار"
-        ),
-        "questions": [
-            ("name", "اسم کانال", "اسم کانالت چیست؟ همان را بنویس و بفرست.", None),
-            (
-                "post_type",
-                "نوع پست",
-                "چه نوع پستی منتشر کند؟",
-                ["📝 فقط متن", "🖼 متن و عکس", "🎬 متن، عکس و ویدیو"],
-            ),
-            (
-                "schedule",
-                "زمان‌بندی",
-                "زمان‌بندی پست داشته باشد؟",
-                [
-                    "⏰ بله، ساعت انتشار را انتخاب کنم",
-                    "⚡ نه، فوری منتشر شود",
-                    "🔀 هر دو",
-                ],
-            ),
-            (
-                "signature",
-                "امضای پست",
-                "زیر همه پست‌ها امضای ثابت کانال بیاید؟",
-                ["✅ بله", "❌ نه"],
-            ),
-        ],
-    },
-    "support": {
-        "title": "🎫 ربات پشتیبانی و تیکت",
-        "desc": "دریافت پیام کاربر و پاسخ مدیر از داخل ربات",
-        "features": (
-            "کاربر تیکت ثبت می‌کند و مدیر از داخل ربات جواب می‌دهد، دسته‌بندی "
-            "تیکت‌ها، وضعیت باز و بسته، اطلاع‌رسانی به مدیر هنگام تیکت جدید، "
-            "بخش سؤال‌های پرتکرار، دیتابیس SQLite خودکار"
-        ),
-        "questions": [
-            (
-                "name",
-                "اسم مجموعه",
-                "اسم مجموعه یا کسب‌وکارت چیست؟ همان را بنویس و بفرست.",
-                None,
-            ),
-            (
-                "categories",
-                "دسته‌بندی تیکت",
-                "تیکت‌ها دسته‌بندی داشته باشند؟",
-                ["✅ بله (فنی، مالی، عمومی)", "❌ نه، همه در یک بخش"],
-            ),
-            (
-                "faq",
-                "سؤال‌های پرتکرار",
-                "بخش سؤال‌های پرتکرار داشته باشد؟",
-                ["✅ بله", "❌ نه"],
-            ),
-            (
-                "notify",
-                "اطلاع به مدیر",
-                "هنگام تیکت جدید به مدیر پیام اطلاع برود؟",
-                ["✅ بله", "❌ نه"],
-            ),
-        ],
-    },
-    "price": {
-        "title": "💱 ربات قیمت ارز و طلا",
-        "desc": "قیمت لحظه‌ای دلار، طلا و ارز دیجیتال",
-        "features": (
-            "نمایش قیمت لحظه‌ای با دکمه‌های شیشه‌ای، به‌روزرسانی خودکار قیمت‌ها، "
-            "ماشین‌حساب تبدیل ارز، هشدار تغییر قیمت برای کاربر، ارسال خودکار "
-            "قیمت در ساعت مشخص به کانال یا کاربر، دیتابیس SQLite خودکار"
-        ),
-        "questions": [
-            ("name", "اسم ربات", "اسم ربات قیمتت چیست؟ همان را بنویس و بفرست.", None),
-            (
-                "items",
-                "قیمت چه چیزی",
-                "قیمت چه چیزی را نشان بدهد؟",
-                ["💵 دلار و طلا", "🪙 ارز دیجیتال", "🌐 همه (دلار، طلا، کریپتو)"],
-            ),
-            (
-                "auto_send",
-                "ارسال خودکار",
-                "قیمت را خودکار هم بفرستد؟",
-                ["⏰ هر ساعت", "📅 روزی یک بار", "👆 نه، فقط با دکمه کاربر"],
-            ),
-            (
-                "alert",
-                "هشدار قیمت",
-                "کاربر بتواند هشدار قیمت بگذارد؟",
-                ["✅ بله", "❌ نه"],
-            ),
-        ],
-    },
-    "font_changer": {
-        "title": "🔤 ربات تغییر فونت",
-        "desc": "متن را به فونت‌های زیبا و تزئینی تبدیل می‌کند",
-        "features": (
-            "تبدیل متن انگلیسی به بیش از ۳۰ فونت تزئینی یونیکد (بولد، ایتالیک، "
-            "گوتیک، حبابی، مربعی و...)، تزئین متن فارسی با نماد و قاب زیبا، "
-            "ساخت بیو و اسم زیبا برای اینستاگرام و تلگرام، کپی‌کردن هر فونت "
-            "با یک ضربه روی متن، محبوب‌ترین فونت‌ها و علاقه‌مندی‌ها، "
-            "پنل مدیریت با آمار کاربران و پیام همگانی، دیتابیس SQLite خودکار"
-        ),
-        "questions": [
-            (
-                "name",
-                "اسم ربات",
-                "اسم ربات تغییر فونت چیست؟ همان را بنویس و بفرست.",
-                None,
-            ),
-            (
-                "fonts",
-                "نوع فونت‌ها",
-                "چه فونت‌هایی داشته باشد؟",
-                ["🔤 انگلیسی تزئینی", "✨ فارسی تزئینی", "🌐 هر دو"],
-            ),
-            (
-                "extra",
-                "قابلیت اضافه",
-                "کدام قابلیت اضافه را داشته باشد؟",
-                ["📝 ساخت بیو اینستاگرام", "⭐ علاقه‌مندی‌ها", "🔥 هر دو"],
-            ),
-            (
-                "join",
-                "قفل کانال",
-                "برای استفاده عضویت در کانال اجباری باشد؟",
-                ["🔒 بله", "🔓 نه"],
-            ),
-        ],
-    },
-    "booking": {
-        "title": "🗓️ ربات رزرو و نوبت‌دهی",
-        "desc": "رزرو نوبت با تقویم و یادآوری خودکار",
-        "features": (
-            "نمایش روزها و ساعت‌های خالی با دکمه شیشه‌ای، رزرو و لغو نوبت، "
-            "یادآوری خودکار قبل از نوبت، پنل مدیریت نوبت‌ها و تعطیلی روزها، "
-            "جلوگیری از رزرو تکراری یک ساعت، دیتابیس SQLite خودکار"
-        ),
-        "questions": [
-            ("name", "اسم ربات", "اسم ربات نوبت‌دهی چیست؟ همان را بنویس و بفرست.", None),
-            (
-                "service",
-                "نوع خدمت",
-                "نوبت برای چه خدمتی است؟",
-                ["✂️ آرایشگاه و زیبایی", "🏥 مطب و مشاوره", "🏋️ باشگاه و کلاس"],
-            ),
-            (
-                "slot",
-                "مدت هر نوبت",
-                "هر نوبت چقدر طول بکشد؟",
-                ["⏱ ۳۰ دقیقه", "⏱ ۱ ساعت", "⏱ ۲ ساعت"],
-            ),
-            (
-                "remind",
-                "یادآوری",
-                "قبل از نوبت یادآوری بفرستد؟",
-                ["✅ بله، یک روز قبل", "✅ بله، یک ساعت قبل", "❌ نه"],
-            ),
-        ],
-    },
-    "poll": {
-        "title": "🗳️ ربات نظرسنجی و رأی‌گیری",
-        "desc": "نظرسنجی با نتیجه زنده و نمودار متنی",
-        "features": (
-            "ساخت نظرسنجی با چند گزینه، رأی با دکمه شیشه‌ای، نتیجه زنده با "
-            "نمودار متنی و درصد، جلوگیری از رأی تکراری، نظرسنجی ناشناس، "
-            "پایان خودکار در زمان مشخص، دیتابیس SQLite خودکار"
-        ),
-        "questions": [
-            ("name", "اسم ربات", "اسم ربات نظرسنجی چیست؟ همان را بنویس و بفرست.", None),
-            (
-                "who",
-                "چه کسی نظرسنجی بسازد",
-                "چه کسی بتواند نظرسنجی بسازد؟",
-                ["👑 فقط مدیر", "👥 همه کاربران"],
-            ),
-            (
-                "anon",
-                "ناشناس بودن",
-                "رأی‌ها ناشناس باشند؟",
-                ["🕶️ بله، ناشناس", "👀 نه، با اسم"],
-            ),
-            (
-                "multi",
-                "چند انتخابی",
-                "کاربر چند گزینه بتواند انتخاب کند؟",
-                ["1️⃣ فقط یک گزینه", "🔢 چند گزینه"],
-            ),
-        ],
-    },
-    "assistant": {
-        "title": "🤖 ربات دستیار شخصی",
-        "desc": "یادآوری، لیست کارها و یادداشت شخصی",
-        "features": (
-            "لیست کارهای روزانه با تیک انجام، یادآوری فارسی، یادداشت شخصی با "
-            "جستجو، پیام صبحگاهی با برنامه روز، آمار انجام کارها، "
-            "دیتابیس SQLite خودکار"
-        ),
-        "questions": [
-            ("name", "اسم ربات", "اسم دستیار شخصی چیست؟ همان را بنویس و بفرست.", None),
-            (
-                "morning",
-                "پیام صبحگاهی",
-                "هر روز صبح برنامه روز را بفرستد؟",
-                ["🌅 بله، ساعت ۸ صبح", "❌ نه"],
-            ),
-            (
-                "voice",
-                "ورودی صوتی",
-                "ویس هم قبول کند؟",
-                ["🎙️ بله", "⌨️ نه، فقط متن"],
-            ),
-        ],
-    },
-    "shop_channel": {
-        "title": "🛍️ ربات فروش کانالی",
-        "desc": "فروش محصول داخل کانال تلگرام با پرداخت کارت‌به‌کارت",
-        "features": (
-            "پست خودکار محصول در کانال با دکمه خرید، سبد خرید، پرداخت "
-            "کارت‌به‌کارت با ارسال رسید و تأیید مدیر، کد رهگیری سفارش، "
-            "موجودی انبار، آمار فروش، دیتابیس SQLite خودکار"
-        ),
-        "questions": [
-            ("name", "اسم فروشگاه", "اسم فروشگاه چیست؟ همان را بنویس و بفرست.", None),
-            (
-                "product",
-                "نوع محصول",
-                "چه چیزی می‌فروشی؟",
-                ["👕 پوشاک و کالا", "💾 فایل و دوره", "🍔 خوراکی"],
-            ),
-            (
-                "pay",
-                "روش پرداخت",
-                "پرداخت چطور باشد؟",
-                ["💳 کارت‌به‌کارت با رسید", "🔗 لینک پرداخت"],
-            ),
-            (
-                "ship",
-                "ارسال",
-                "ارسال محصول چطور است؟",
-                ["📦 پست", "🛵 پیک شهری", "📥 دانلود فایل"],
-            ),
-        ],
-    },
-}
-
-
-# قابلیت‌های پیشرفته‌تر برای قالب‌های قبلی + یک سؤال اضافه برای هرکدام
-_TEMPLATE_UPGRADES = {
-    "shop": (
-        (
-            "، جستجوی محصول، کد تخفیف، موجودی انبار و هشدار تمام‌شدن، پیگیری وضعیت "
-            "سفارش با کد رهگیری، پیام همگانی مدیر به کاربران، آمار فروش روزانه و ماهانه"
-        ),
-        (
-            "discount",
-            "کد تخفیف",
-            "کد تخفیف برای مشتری‌ها داشته باشد؟",
-            ["✅ بله", "❌ نه"],
-        ),
-    ),
-    "group": (
-        (
-            "، ضد فلود (محدودیت پیام پشت سر هم)، قفل لینک و فوروارد و عکس با دستور مدیر، "
-            "لیست کلمات ممنوع قابل ویرایش، گزارش پیام به مدیر، رتبه فعال‌ترین اعضا"
-        ),
-        (
-            "anti_flood",
-            "ضد فلود",
-            "ضد فلود داشته باشد؟ (جلوگیری از پیام‌های پشت سر هم)",
-            ["✅ بله", "❌ نه"],
-        ),
-    ),
-    "downloader": (
-        (
-            "، صف دانلود، تاریخچه دانلود کاربر، محدودیت روزانه برای هر کاربر، "
-            "ارسال فقط صدا (MP3) از ویدیو، آمار دانلود و محبوب‌ترین لینک‌ها برای مدیر"
-        ),
-        (
-            "daily_limit",
-            "محدودیت روزانه",
-            "برای هر کاربر محدودیت دانلود روزانه بگذارد؟",
-            ["✅ بله، روزی ۱۰ دانلود", "♾ نه، نامحدود باشد"],
-        ),
-    ),
-    "channel": (
-        (
-            "، واترمارک خودکار روی عکس‌ها، دکمه شیشه‌ای زیر پست‌ها، آمار بازدید و "
-            "واکنش پست‌ها، پست تکراری خودکار (مثل تبلیغ روزانه)، بکاپ از پست‌های منتشرشده"
-        ),
-        (
-            "watermark",
-            "واترمارک",
-            "روی عکس‌های کانال واترمارک اسم کانال بزند؟",
-            ["✅ بله", "❌ نه"],
-        ),
-    ),
-    "support": (
-        (
-            "، امتیازدهی کاربر به پاسخ پشتیبانی، پاسخ‌های آماده برای مدیر، "
-            "ارجاع تیکت به بخش دیگر، آمار تیکت‌های باز و میانگین زمان پاسخ، "
-            "پیام خودکار خارج از ساعت کاری"
-        ),
-        (
-            "rating",
-            "امتیازدهی",
-            "کاربر بعد از بسته‌شدن تیکت امتیاز بدهد؟",
-            ["✅ بله", "❌ نه"],
-        ),
-    ),
-    "price": (
-        (
-            "، نمودار تغییر قیمت ۲۴ ساعت اخیر به صورت متن، مقایسه قیمت چند صرافی، "
-            "ماشین‌حساب تبدیل مبلغ، خبرهای مهم بازار، تاریخچه قیمت روزانه"
-        ),
-        (
-            "chart",
-            "نمودار قیمت",
-            "نمودار تغییر قیمت هم نشان بدهد؟",
-            ["✅ بله", "❌ نه"],
-        ),
-    ),
-}
-for _key, (_extra_features, _extra_question) in _TEMPLATE_UPGRADES.items():
-    TEMPLATES[_key]["features"] += _extra_features
-    TEMPLATES[_key]["questions"].append(_extra_question)
-
-# قالب‌های جدید
-TEMPLATES.update(
-    {
-        "ai_chat": {
-            "title": "🤖 ربات چت هوش مصنوعی",
-            "desc": "چت با مدل‌های هوش مصنوعی با حافظه گفتگو",
-            "features": (
-                "اتصال به API سازگار با OpenAI با کلید و آدرس قابل تنظیم در بالای فایل، "
-                "حافظه گفتگو برای هر کاربر، چند شخصیت آماده (دستیار، معلم، برنامه‌نویس)، "
-                "پاسخ زنده کلمه‌به‌کلمه، محدودیت پیام روزانه، آمار مصرف و کاربران برای "
-                "مدیر، دیتابیس SQLite خودکار"
-            ),
-            "questions": [
-                (
-                    "name",
-                    "اسم ربات",
-                    "اسم ربات هوش مصنوعی‌ات چیست؟ همان را بنویس و بفرست.",
-                    None,
-                ),
-                (
-                    "personality",
-                    "شخصیت ربات",
-                    "شخصیت پیش‌فرض ربات چه باشد؟",
-                    [
-                        "🧑‍💼 دستیار عمومی",
-                        "👨‍🏫 معلم و آموزش",
-                        "💻 برنامه‌نویس",
-                        "🎭 کاربر خودش انتخاب کند",
-                    ],
-                ),
-                (
-                    "memory",
-                    "حافظه گفتگو",
-                    "حافظه گفتگو داشته باشد؟",
-                    ["✅ بله، حرف‌های قبلی را یادش بماند", "❌ نه، هر پیام جدا باشد"],
-                ),
-                (
-                    "daily_limit",
-                    "محدودیت روزانه",
-                    "برای هر کاربر محدودیت پیام روزانه بگذارد؟",
-                    ["✅ بله، روزی ۲۰ پیام", "♾ نه، نامحدود باشد"],
-                ),
-                (
-                    "forced_join",
-                    "عضویت اجباری",
-                    "عضویت اجباری در کانال داشته باشد؟",
-                    ["✅ بله", "❌ نه"],
-                ),
-            ],
-        },
-        "quiz_game": {
-            "title": "🎮 ربات بازی و مسابقه",
-            "desc": "سؤال و جواب، امتیاز و جدول رتبه‌بندی",
-            "features": (
-                "بانک سؤال با دسته‌بندی، مسابقه زمان‌دار با دکمه‌های گزینه، امتیاز و "
-                "سطح کاربر، جدول رتبه‌بندی هفتگی و کلی، چالش روزانه، پنل مدیریت برای "
-                "افزودن سؤال، دعوت از دوستان با لینک اختصاصی، دیتابیس SQLite خودکار"
-            ),
-            "questions": [
-                (
-                    "name",
-                    "اسم ربات",
-                    "اسم ربات بازی‌ات چیست؟ همان را بنویس و بفرست.",
-                    None,
-                ),
-                (
-                    "category",
-                    "دسته سؤال‌ها",
-                    "سؤال‌ها در چه زمینه‌ای باشند؟",
-                    [
-                        "🌍 اطلاعات عمومی",
-                        "⚽ ورزشی",
-                        "🎬 فیلم و سریال",
-                        "🔀 همه دسته‌ها",
-                    ],
-                ),
-                (
-                    "timer",
-                    "زمان هر سؤال",
-                    "برای هر سؤال چقدر وقت باشد؟",
-                    ["⏱ ۱۵ ثانیه", "⏱ ۳۰ ثانیه", "♾ بدون محدودیت زمان"],
-                ),
-                (
-                    "leaderboard",
-                    "جدول رتبه",
-                    "جدول رتبه‌بندی بهترین بازیکن‌ها داشته باشد؟",
-                    ["✅ بله", "❌ نه"],
-                ),
-                (
-                    "prize",
-                    "جایزه",
-                    "برای نفرات برتر جایزه یا امتیاز ویژه باشد؟",
-                    ["🏆 بله", "❌ نه، فقط برای سرگرمی"],
-                ),
-            ],
-        },
-        "reminder": {
-            "title": "📅 ربات یادآوری و برنامه‌ریزی",
-            "desc": "یادآوری کارها و برنامه روزانه با پیام خودکار",
-            "features": (
-                "ثبت یادآوری با متن و زمان، یادآوری تکرارشونده روزانه و هفتگی، لیست "
-                "کارهای امروز، تیک انجام‌شدن کار، پیام صبحگاهی برنامه روز، منطقه "
-                "زمانی تهران، دیتابیس SQLite خودکار"
-            ),
-            "questions": [
-                (
-                    "name",
-                    "اسم ربات",
-                    "اسم ربات یادآوری‌ات چیست؟ همان را بنویس و بفرست.",
-                    None,
-                ),
-                (
-                    "repeat",
-                    "یادآوری تکرارشونده",
-                    "یادآوری تکرارشونده (هر روز، هر هفته) داشته باشد؟",
-                    ["✅ بله", "❌ نه، فقط یک بار"],
-                ),
-                (
-                    "morning",
-                    "پیام صبحگاهی",
-                    "هر صبح برنامه آن روز را خودکار بفرستد؟",
-                    ["✅ بله", "❌ نه"],
-                ),
-                (
-                    "todo",
-                    "لیست کارها",
-                    "لیست کارها با تیک انجام‌شدن داشته باشد؟",
-                    ["✅ بله", "❌ نه، فقط یادآوری"],
-                ),
-            ],
-        },
-        "news": {
-            "title": "📰 ربات خبر و RSS",
-            "desc": "ارسال خودکار آخرین خبرها از سایت‌های خبری",
-            "features": (
-                "خواندن فید RSS سایت‌های خبری و ارسال خبر جدید، دسته‌بندی خبرها، "
-                "جلوگیری از ارسال خبر تکراری، خلاصه خبر با لینک منبع، ارسال به کانال "
-                "یا کاربر، تنظیم فاصله بررسی خبرها، دیتابیس SQLite خودکار"
-            ),
-            "questions": [
-                (
-                    "name",
-                    "اسم ربات",
-                    "اسم ربات خبری‌ات چیست؟ همان را بنویس و بفرست.",
-                    None,
-                ),
-                (
-                    "category",
-                    "دسته خبر",
-                    "چه خبرهایی بفرستد؟",
-                    [
-                        "🏛 سیاسی و عمومی",
-                        "💻 فناوری",
-                        "⚽ ورزشی",
-                        "💰 اقتصادی",
-                        "🔀 همه",
-                    ],
-                ),
-                (
-                    "destination",
-                    "مقصد ارسال",
-                    "خبرها کجا ارسال شوند؟",
-                    ["📢 کانال تلگرام", "👤 چت کاربر", "🔀 هر دو"],
-                ),
-                (
-                    "interval",
-                    "فاصله بررسی",
-                    "هر چند وقت خبر جدید را بررسی کند؟",
-                    ["⏱ هر ۱۵ دقیقه", "🕐 هر ساعت", "📅 روزی چند بار"],
-                ),
-            ],
-        },
-        "lottery": {
-            "title": "🎁 ربات قرعه‌کشی و جایزه",
-            "desc": "ثبت‌نام، قرعه‌کشی شفاف و اعلام برنده",
-            "features": (
-                "ثبت‌نام در قرعه‌کشی با یک دکمه، شرط عضویت در کانال، امتیاز اضافه با "
-                "دعوت دوستان، قرعه‌کشی تصادفی و شفاف با اعلام برنده در کانال، چند "
-                "برنده هم‌زمان، پنل مدیریت قرعه‌کشی‌ها، دیتابیس SQLite خودکار"
-            ),
-            "questions": [
-                (
-                    "name",
-                    "اسم قرعه‌کشی",
-                    "اسم ربات قرعه‌کشی‌ات چیست؟ همان را بنویس و بفرست.",
-                    None,
-                ),
-                (
-                    "prize",
-                    "جایزه",
-                    "جایزه قرعه‌کشی چه باشد؟",
-                    [
-                        "💵 پول نقد",
-                        "🎁 محصول یا کالا",
-                        "⭐ اشتراک یا اکانت",
-                        "✍️ خودم در پنل می‌نویسم",
-                    ],
-                ),
-                (
-                    "referral",
-                    "امتیاز دعوت",
-                    "با دعوت هر دوست، شانس برنده‌شدن بیشتر شود؟",
-                    ["✅ بله", "❌ نه، همه شانس برابر"],
-                ),
-                (
-                    "forced_join",
-                    "عضویت اجباری",
-                    "شرکت‌کننده باید عضو کانال باشد؟",
-                    ["✅ بله", "❌ نه"],
-                ),
-                (
-                    "winners",
-                    "تعداد برنده",
-                    "چند برنده انتخاب شود؟",
-                    ["🥇 یک نفر", "🏆 سه نفر", "✍️ خودم در پنل انتخاب کنم"],
-                ),
-            ],
-        },
-        "course": {
-            "title": "🏫 ربات آموزشی و دوره",
-            "desc": "درس، آزمون و پیشرفت دانشجو داخل تلگرام",
-            "features": (
-                "دسته‌بندی دوره‌ها و درس‌ها با متن و ویدیو، آزمون پایان هر درس با "
-                "نمره، نمایش پیشرفت دانشجو، قفل درس بعدی تا قبولی در آزمون، پنل "
-                "مدیریت برای افزودن درس و سؤال، گواهی پایان دوره به صورت متن، "
-                "دیتابیس SQLite خودکار"
-            ),
-            "questions": [
-                (
-                    "name",
-                    "اسم دوره",
-                    "اسم دوره یا آموزشگاهت چیست؟ همان را بنویس و بفرست.",
-                    None,
-                ),
-                (
-                    "subject",
-                    "موضوع آموزش",
-                    "چه چیزی آموزش می‌دهی؟",
-                    [
-                        "💻 برنامه‌نویسی",
-                        "🗣 زبان خارجی",
-                        "📚 درسی و کنکور",
-                        "🎨 هنر و مهارت",
-                        "✍️ موضوع دیگر",
-                    ],
-                ),
-                (
-                    "exam",
-                    "آزمون",
-                    "پایان هر درس آزمون داشته باشد؟",
-                    ["✅ بله، با نمره", "❌ نه"],
-                ),
-                (
-                    "lock",
-                    "قفل درس‌ها",
-                    "درس بعدی تا تمام‌کردن درس قبلی قفل باشد؟",
-                    ["✅ بله", "❌ نه، همه درس‌ها باز باشند"],
-                ),
-                (
-                    "paid",
-                    "رایگان یا پولی",
-                    "دوره رایگان است یا پولی؟",
-                    ["🆓 رایگان", "💳 پولی با پرداخت کارت‌به‌کارت"],
-                ),
-            ],
-        },
-        "referral": {
-            "title": "👥 ربات زیرمجموعه‌گیری و امتیاز",
-            "desc": "لینک دعوت، امتیاز و کیف پول کاربر",
-            "features": (
-                "لینک دعوت اختصاصی برای هر کاربر، امتیاز برای هر زیرمجموعه، کیف پول "
-                "و موجودی، برداشت موجودی با درخواست به مدیر، جدول برترین دعوت‌کننده‌ها، "
-                "پاداش روزانه ورود، پنل مدیریت و آمار، دیتابیس SQLite خودکار"
-            ),
-            "questions": [
-                ("name", "اسم ربات", "اسم رباتت چیست؟ همان را بنویس و بفرست.", None),
-                (
-                    "reward",
-                    "پاداش دعوت",
-                    "پاداش هر دعوت موفق چه باشد؟",
-                    ["⭐ امتیاز", "💵 پول به کیف پول", "🎁 هر دو"],
-                ),
-                (
-                    "daily_bonus",
-                    "پاداش روزانه",
-                    "پاداش روزانه ورود داشته باشد؟",
-                    ["✅ بله", "❌ نه"],
-                ),
-                (
-                    "withdraw",
-                    "برداشت",
-                    "کاربر بتواند درخواست برداشت موجودی بدهد؟",
-                    ["✅ بله", "❌ نه"],
-                ),
-                (
-                    "forced_join",
-                    "عضویت اجباری",
-                    "عضویت اجباری در کانال داشته باشد؟",
-                    ["✅ بله", "❌ نه"],
-                ),
-            ],
-        },
-        "weather": {
-            "title": "🌤️ ربات آب‌وهوا",
-            "desc": "هوای شهرها و پیش‌بینی چند روز آینده",
-            "features": (
-                "جستجوی شهر با اسم فارسی و انگلیسی، هوای الان با دما و رطوبت و باد، "
-                "پیش‌بینی ۵ روز آینده، شهرهای محبوب کاربر، ارسال خودکار هوای صبحگاهی، "
-                "هشدار هوای بد، دیتابیس SQLite خودکار"
-            ),
-            "questions": [
-                (
-                    "name",
-                    "اسم ربات",
-                    "اسم ربات آب‌وهوایت چیست؟ همان را بنویس و بفرست.",
-                    None,
-                ),
-                (
-                    "forecast",
-                    "پیش‌بینی",
-                    "پیش‌بینی چند روز آینده هم نشان بدهد؟",
-                    ["✅ بله، ۵ روز آینده", "❌ نه، فقط هوای الان"],
-                ),
-                (
-                    "morning",
-                    "ارسال صبحگاهی",
-                    "هر صبح هوای شهر محبوب کاربر را خودکار بفرستد؟",
-                    ["✅ بله", "❌ نه"],
-                ),
-                (
-                    "favorites",
-                    "شهرهای محبوب",
-                    "کاربر شهرهای محبوبش را ذخیره کند؟",
-                    ["✅ بله", "❌ نه"],
-                ),
-            ],
-        },
-    }
-)
-
-
-TEMPLATES.update(
-    {
-        "music": {
-            "title": "🎵 ربات موزیک",
-            "desc": "جستجو و دانلود آهنگ با لیست علاقه‌مندی",
-            "features": (
-                "جستجوی آهنگ با اسم خواننده، ارسال فایل صوتی، لیست "
-                "علاقه‌مندی هر کاربر، آهنگ‌های پرطرفدار، پنل مدیریت و آمار"
-            ),
-            "questions": [
-                ("name", "اسم ربات", "اسم ربات موزیکت چیست؟ بنویس و بفرست.", None),
-                (
-                    "source",
-                    "منبع آهنگ",
-                    "آهنگ‌ها از کجا بیایند؟",
-                    ["📁 فایل‌هایی که مدیر آپلود می‌کند", "🌐 جستجو در اینترنت"],
-                ),
-                (
-                    "favorites",
-                    "علاقه‌مندی",
-                    "لیست علاقه‌مندی برای هر کاربر داشته باشد؟",
-                    ["✅ بله", "❌ نه"],
-                ),
-                (
-                    "forced_join",
-                    "عضویت اجباری",
-                    "عضویت اجباری در کانال داشته باشد؟",
-                    ["✅ بله", "❌ نه"],
-                ),
-            ],
-        },
-        "finance": {
-            "title": "💰 ربات حسابداری شخصی",
-            "desc": "ثبت درآمد و هزینه با گزارش ماهانه",
-            "features": (
-                "ثبت درآمد و هزینه با دسته‌بندی، گزارش روزانه و ماهانه، "
-                "بودجه ماهانه و هشدار خرج زیاد، نمودار متنی و خروجی اکسل"
-            ),
-            "questions": [
-                ("name", "اسم ربات", "اسم ربات حسابداری‌ات چیست؟ بنویس و بفرست.", None),
-                (
-                    "currency",
-                    "واحد پول",
-                    "واحد پول چه باشد؟",
-                    ["🇮🇷 تومان", "💵 دلار", "🔀 هر دو"],
-                ),
-                (
-                    "report",
-                    "گزارش خودکار",
-                    "گزارش خودکار بفرستد؟",
-                    ["📅 روزانه", "🗓 ماهانه", "❌ نه"],
-                ),
-                (
-                    "budget",
-                    "بودجه",
-                    "سقف بودجه ماهانه و هشدار داشته باشد؟",
-                    ["✅ بله", "❌ نه"],
-                ),
-            ],
-        },
-        "fitness": {
-            "title": "🏋️ ربات ورزش و رژیم",
-            "desc": "برنامه تمرین، رژیم غذایی و یادآوری روزانه",
-            "features": (
-                "برنامه تمرین هفتگی بر اساس هدف، رژیم غذایی، ثبت وزن و "
-                "پیشرفت، یادآوری تمرین و نوشیدن آب، چالش روزانه"
-            ),
-            "questions": [
-                ("name", "اسم ربات", "اسم ربات ورزشی‌ات چیست؟ بنویس و بفرست.", None),
-                (
-                    "goal",
-                    "هدف اصلی",
-                    "هدف اصلی کاربران چیست؟",
-                    ["🔥 کاهش وزن", "💪 عضله‌سازی", "🏃 تناسب اندام"],
-                ),
-                (
-                    "place",
-                    "محل تمرین",
-                    "تمرین‌ها کجا انجام می‌شوند؟",
-                    ["🏠 خانه", "🏋️ باشگاه", "🔀 هر دو"],
-                ),
-                (
-                    "reminder",
-                    "یادآوری",
-                    "یادآوری روزانه تمرین داشته باشد؟",
-                    ["✅ بله", "❌ نه"],
-                ),
-            ],
-        },
-        "exam": {
-            "title": "🎓 ربات آزمون و تست",
-            "desc": "آزمون چهارگزینه‌ای با نمره و رتبه‌بندی",
-            "features": (
-                "بانک سؤال چهارگزینه‌ای با دسته‌بندی درس، آزمون زمان‌دار، "
-                "نمره و پاسخ‌نامه، جدول رتبه‌بندی، پنل مدیریت سؤال‌ها"
-            ),
-            "questions": [
-                ("name", "اسم ربات", "اسم ربات آزمونت چیست؟ بنویس و بفرست.", None),
-                (
-                    "subject",
-                    "موضوع آزمون",
-                    "آزمون‌ها درباره چیست؟",
-                    ["📚 درسی و کنکور", "🌍 زبان", "🧠 عمومی"],
-                ),
-                (
-                    "timer",
-                    "زمان آزمون",
-                    "آزمون زمان‌دار باشد؟",
-                    ["⏱ بله", "❌ نه"],
-                ),
-                (
-                    "ranking",
-                    "رتبه‌بندی",
-                    "جدول رتبه‌بندی کاربران داشته باشد؟",
-                    ["✅ بله", "❌ نه"],
-                ),
-            ],
-        },
-        "book": {
-            "title": "📚 ربات کتابخانه",
-            "desc": "جستجو و دانلود کتاب با دسته‌بندی",
-            "features": (
-                "جستجوی کتاب با اسم و نویسنده، دسته‌بندی موضوعی، ارسال فایل "
-                "PDF، کتاب‌های پرطرفدار، درخواست کتاب و پنل مدیریت"
-            ),
-            "questions": [
-                ("name", "اسم ربات", "اسم ربات کتابخانه‌ات چیست؟ بنویس و بفرست.", None),
-                (
-                    "genre",
-                    "موضوع کتاب‌ها",
-                    "کتاب‌ها بیشتر چه موضوعی باشند؟",
-                    ["📖 رمان و داستان", "🧠 روانشناسی و موفقیت", "📚 همه موضوع‌ها"],
-                ),
-                (
-                    "request",
-                    "درخواست کتاب",
-                    "کاربر بتواند کتاب درخواست کند؟",
-                    ["✅ بله", "❌ نه"],
-                ),
-                (
-                    "forced_join",
-                    "عضویت اجباری",
-                    "عضویت اجباری در کانال داشته باشد؟",
-                    ["✅ بله", "❌ نه"],
-                ),
-            ],
-        },
-        "file_shop": {
-            "title": "💾 ربات فروش فایل",
-            "desc": "فروش فایل دیجیتال با تحویل خودکار",
-            "features": (
-                "لیست فایل‌ها با توضیح و قیمت، پرداخت کارت‌به‌کارت با تأیید "
-                "مدیر، تحویل خودکار فایل بعد از پرداخت، کد تخفیف و آمار فروش"
-            ),
-            "questions": [
-                ("name", "اسم فروشگاه", "اسم فروشگاه فایلت چیست؟ بنویس و بفرست.", None),
-                (
-                    "file_type",
-                    "نوع فایل",
-                    "چه فایلی می‌فروشی؟",
-                    ["🎓 دوره و آموزش", "💻 سورس و قالب", "📄 جزوه و کتاب"],
-                ),
-                (
-                    "payment",
-                    "روش پرداخت",
-                    "پرداخت چطور باشد؟",
-                    ["💳 کارت‌به‌کارت", "🏦 درگاه زرین‌پال", "🔀 هر دو"],
-                ),
-                (
-                    "discount",
-                    "کد تخفیف",
-                    "کد تخفیف داشته باشد؟",
-                    ["✅ بله", "❌ نه"],
-                ),
-            ],
-        },
-    }
-)
-
-
-def start_template_flow(key: str) -> dict:
-    return {"template": key, "step": 0, "answers": {}}
-
-
-def current_template_question(flow: dict):
-    template = TEMPLATES[flow["template"]]
-    if flow["step"] >= len(template["questions"]):
-        return None
-    return template["questions"][flow["step"]]
-
-
-def answer_template(flow: dict, value: str) -> bool:
-    """پاسخ سؤال فعلی را ثبت می‌کند؛ True یعنی سؤال‌ها تمام شده‌اند."""
-    question = current_template_question(flow)
-    if question is None:
-        return True
-    flow["answers"][question[0]] = value.strip()
-    flow["step"] += 1
-    return current_template_question(flow) is None
-
-
-def template_summary(flow: dict) -> str:
-    template = TEMPLATES[flow["template"]]
-    lines = [f"{template['title']}", "━━━━━━━━━━━━━━"]
-    for key, label, _text, _options in template["questions"]:
-        lines.append(f"• {label}: {flow['answers'].get(key, '—')}")
-    return "\n".join(lines)
-
-
-def build_template_prompt(flow: dict) -> str:
-    template = TEMPLATES[flow["template"]]
-    answers = "\n".join(
-        f"- {label}: {flow['answers'].get(key, '—')}"
-        for key, label, _text, _options in template["questions"]
-    )
-    return (
-        f"یک {template['title']} کامل و آماده اجرا با پایتون و کتابخانه "
-        "python-telegram-bot بساز.\n\n"
-        f"مشخصات انتخاب‌شده توسط کاربر:\n{answers}\n\n"
-        f"قابلیت‌های لازم: {template['features']}.\n\n"
-        "شرایط ساخت:\n"
-        "- همه متن‌های ربات فارسی و ساده باشند و همه‌چیز دکمه‌ای باشد؛ "
-        "دکمه‌های شیشه‌ای رنگی با style های primary و success و danger.\n"
-        "- در بالای main.py فقط دو مقدار BOT_TOKEN و ADMIN_ID برای ویرایش باشد "
-        "و بقیه تنظیم‌ها (مثل آیدی کانال یا شماره کارت) هم همان بالا با توضیح فارسی بیاید.\n"
-        "- دیتابیس SQLite هنگام اولین اجرا خودکار ساخته شود.\n"
-        "- پنل مدیریت فقط برای ADMIN_ID باز شود.\n"
-        "- کد کامل و بدون TODO و جای خالی باشد و خطاها مدیریت شوند تا ربات کرش نکند.\n"
-        "- کیفیت حرفه‌ای و خفن:\n"
-        "  • پیام خوش‌آمد زیبا و مرتب با دکمه‌های شیشه‌ای هم‌اندازه و یکدست\n"
-        "  • دکمه بازگشت و منوی اصلی در همه صفحه‌ها، صفحه‌بندی لیست‌های طولانی\n"
-        "  • تأیید قبل از حذف و قبل از کارهای مهم، جلوگیری از اسپم و کلیک پشت سر هم\n"
-        "  • ذخیره کاربران، پیام همگانی مدیر، آمار کامل در پنل مدیریت "
-        "(کاربران، فعالیت امروز، درآمد یا سفارش اگر دارد)\n"
-        "  • پنل مدیریت کامل: مدیریت همه بخش‌ها با دکمه، بدون نیاز به دست‌کاری کد\n"
-        "  • امنیت: فقط مدیر به پنل برسد، ورودی‌ها بررسی شوند، خطاها لاگ شوند "
-        "و هندلر خطای سراسری نگذارد ربات کرش کند\n"
-        "  • سرعت: پاسخ سریع، کوئری‌های سبک دیتابیس و کش کردن چیزهای ثابت\n"
-        "  • کد تمیز و بخش‌بندی‌شده با تابع‌های جدا برای هر بخش و کامنت فارسی کوتاه\n"
-        "  • بکاپ دیتابیس از پنل مدیریت و بازیابی آن\n"
-        "- فایل‌ها: `main.py` و `requirements.txt` و `README.md` آموزشی فارسی "
-        "برای راه‌اندازی روی Wispbyte.\n"
-        "- در پایان کوتاه بگو چطور توکن بگیرد، کجا وارد کند و چطور روشنش کند."
-    )
-
-
-def templates_text() -> str:
-    return (
-        "🧩 قالب‌های آماده ربات\n━━━━━━━━━━━━━━\n"
-        f"{len(TEMPLATES)} قالب آماده هست. یکی را انتخاب کن؛ چند سؤال ساده "
-        "دکمه‌ای می‌پرسم و بعد پروژه کامل و آماده آپلود در Wispbyte را "
-        "تحویل می‌دهم 👇"
-    )
-
-
-def templates_kb() -> InlineKeyboardMarkup:
-    rows, row = [], []
-    for key, template in TEMPLATES.items():
-        row.append(btn(template["title"], f"template:start:{key}", "primary"))
-        if len(row) == 2:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
-    rows.append([btn("🏠 منوی اصلی", "menu", "success")])
-    return InlineKeyboardMarkup(rows)
-
-
-def template_question_view(flow: dict) -> tuple[str, InlineKeyboardMarkup]:
-    template = TEMPLATES[flow["template"]]
-    question = current_template_question(flow)
-    total = len(template["questions"])
-    text = (
-        f"{template['title']}\n━━━━━━━━━━━━━━\n"
-        f"سؤال {flow['step'] + 1} از {total}:\n{question[2]}"
-    )
-    rows = []
-    if question[3]:
-        for index, option in enumerate(question[3]):
-            rows.append(
-                [
-                    btn(
-                        option,
-                        f"template:answer:{index}",
-                        "success" if index == 0 else "primary",
-                    )
-                ]
-            )
-    rows.append([btn("❌ انصراف", "templates", "danger")])
-    return text, InlineKeyboardMarkup(rows)
-
-
-def template_summary_view(flow: dict) -> tuple[str, InlineKeyboardMarkup]:
-    text = template_summary(flow) + "\n\nهمه‌چیز آماده است؛ بسازمش؟"
-    kb = InlineKeyboardMarkup(
-        [
-            [btn("🚀 بله، بسازش", "template:build", "success")],
-            [
-                btn("🔁 از اول", f"template:start:{flow['template']}", "primary"),
-                btn("❌ انصراف", "templates", "danger"),
-            ],
-        ]
-    )
-    return text, kb
-
-
-HELP_TEXT = (
-    "ℹ️ راهنمای LOGIX AI\n"
-    "━━━━━━━━━━━━━━\n"
-    "💻 نوشتن کد: بگو چه برنامه یا رباتی می‌خواهی؛ کد کامل را می‌نویسم، "
-    "تست می‌کنم و به صورت فایل می‌فرستم.\n\n"
-    "🐞 تست و رفع باگ: کدت را بفرست (متن یا فایل)؛ اول خودم تستش می‌کنم، "
-    "بعد باگ‌هایش را پیدا و نسخه اصلاح‌شده می‌دهم.\n\n"
-    "💬 چت کدنویسی: هر سؤال برنامه‌نویسی داری بپرس.\n\n"
-    "📎 ارسال فایل: همه فرمت‌ها پشتیبانی می‌شوند؛ کد، زیپ، PDF، ورد، اکسل، "
-    "عکس و هر فایل دیگری.\n\n"
-    "👑 پنل مدیریت: مدل‌های هوش مصنوعی خودت را با کلید API از سایت‌های مختلف "
-    "اضافه، تست، فعال یا حذف کن.\n\n"
-    "📁 پروژه‌های من: هر کدی که ساخته شود خودکار ذخیره می‌شود و می‌توانی "
-    "دوباره فایل یا زیپ آن را دانلود کنی.\n\n"
-    "📊 آمار مصرف: تعداد درخواست و توکن مصرفی هر مدل را نشان می‌دهد.\n\n"
-    "🔄 اگر مدل فعال خطا بدهد، ربات خودش مدل بعدی را امتحان می‌کند و پاسخ را زنده "
-    "همان‌طور که نوشته می‌شود نشان می‌دهد.\n\n"
-    "🗂 ادامه و ساده‌کردن هر پروژه به صورت نسخه جدید زیر همان پروژه ذخیره می‌شود.\n\n"
-    "💾 از پنل مدیریت می‌توانی بکاپ دیتابیس بگیری؛ برای بازگردانی، همان فایل "
-    "بکاپ را برای ربات بفرست.\n\n"
-    "✨ قابلیت‌ها: قالب‌های آماده، جستجوی وب، ساخت عکس، یادآوری‌ها، "
-    "پاسخ صوتی فارسی، خروجی PDF و پاک‌کردن حافظه در بخش قابلیت‌ها هستند.\n\n"
-    "🧩 قالب‌های آماده: ۲۵ قالب آماده ربات؛ چند سؤال دکمه‌ای جواب بده و "
-    "پروژه کامل را تحویل بگیر.\n\n"
-    "🎙️ پاسخ صوتی: از قابلیت‌ها روشنش کن تا کنار هر پاسخ ویس فارسی هم بیاید.\n\n"
-    "📄 خروجی PDF: آخرین پاسخ را از قابلیت‌ها به فایل PDF زیبا تبدیل کن.\n\n"
-    "🧠 حافظه بلندمدت: بگو «یادت باشه ...» تا همیشه یادش بماند؛ از دکمه "
-    "«حافظه من» می‌توانی ببینی و حذفش کنی.\n\n"
-    "⏰ یادآوری: بگو «فردا ساعت ۹ یادم بنداز سرور را چک کنم» یا "
-    "«۳۰ دقیقه دیگه یادم بنداز ...».\n\n"
-    "🌐 جستجوی وب: از دکمه جستجوی وب سؤالت را بپرس تا با اطلاعات روز و منبع جواب بدهم.\n\n"
-    "🎨 ساخت عکس: توضیح عکس را بفرست؛ اگر سایتت مدل ساخت عکس داشته باشد، عکس را می‌سازم. "
-    "نام مدل عکس را از پنل مدیریت می‌توانی تنظیم کنی.\n\n"
-    "✏️ ویرایش پروژه: روی هر پروژه ذخیره‌شده دکمه ویرایش هست؛ تغییرت را بگو تا نسخه جدیدش ساخته شود.\n\n"
-    "🔔 نگهبان مدل‌ها: ربات هر چند ساعت مدل‌ها را تست می‌کند و اگر مدلی خراب شد خبرت می‌کند.\n\n"
-    "❌ هنگام فکر کردن ربات، با دکمه قرمز می‌توانی درخواست را لغو کنی."
-)
-
-
-# ============================================================
-# حافظه بلندمدت، یادآوری، جستجوی وب، ساخت عکس و نگهبان مدل‌ها
-# ============================================================
-TEHRAN_TZ = ZoneInfo("Asia/Tehran")
-
-
-def add_memory(text: str) -> int:
-    with db() as conn:
-        cur = conn.execute(
-            "INSERT INTO memories (text, created_at) VALUES (?, ?)",
-            (text.strip()[:500], datetime.now().strftime("%Y-%m-%d %H:%M")),
-        )
-        return int(cur.lastrowid)
-
-
-def list_memories() -> list[sqlite3.Row]:
-    with db() as conn:
-        return conn.execute("SELECT * FROM memories ORDER BY id").fetchall()
-
-
-def delete_memory(memory_id: int) -> None:
-    with db() as conn:
-        conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
-
-
-def memories_text() -> str:
-    rows = list_memories()
-    if not rows:
-        return (
-            "🧠 حافظه بلندمدت\n━━━━━━━━━━━━━━\n"
-            "هنوز چیزی یادم نیست.\n\n"
-            "هر وقت گفتی «یادت باشه ...» آن را اینجا نگه می‌دارم و در همه "
-            "پاسخ‌ها رعایتش می‌کنم."
-        )
-    lines = "\n".join(f"{i}. {row['text']}" for i, row in enumerate(rows, 1))
-    return f"🧠 حافظه بلندمدت\n━━━━━━━━━━━━━━\n{lines}\n\nبرای حذف، روی دکمه‌اش بزن 👇"
-
-
-def memories_kb() -> InlineKeyboardMarkup:
-    rows = []
-    for i, row in enumerate(list_memories(), 1):
-        rows.append([btn(f"🗑 حذف حافظه {i}", f"memory:delete:{row['id']}", "danger")])
-    rows.append([btn("🏠 منوی اصلی", "menu", "primary")])
-    return InlineKeyboardMarkup(rows)
-
-
-def add_reminder(text: str, remind_at: float) -> int:
-    with db() as conn:
-        cur = conn.execute(
-            "INSERT INTO reminders (text, remind_at, created_at) VALUES (?, ?, ?)",
-            (
-                text.strip()[:500],
-                remind_at,
-                datetime.now().strftime("%Y-%m-%d %H:%M"),
-            ),
-        )
-        return int(cur.lastrowid)
-
-
-def list_reminders() -> list[sqlite3.Row]:
-    with db() as conn:
-        return conn.execute(
-            "SELECT * FROM reminders WHERE done = 0 ORDER BY remind_at"
-        ).fetchall()
-
-
-def delete_reminder(reminder_id: int) -> None:
-    with db() as conn:
-        conn.execute("DELETE FROM reminders WHERE id = ?", (reminder_id,))
-
-
-def reminder_when_text(remind_at: float) -> str:
-    when = datetime.fromtimestamp(remind_at, TEHRAN_TZ)
-    return fa_digits(when.strftime("%Y/%m/%d ساعت %H:%M"))
-
-
-def reminders_text() -> str:
-    rows = list_reminders()
-    if not rows:
-        return (
-            "⏰ یادآوری‌ها\n━━━━━━━━━━━━━━\n"
-            "یادآوری فعالی نداری.\n\n"
-            "مثال: «فردا ساعت ۹ یادم بنداز سرور را چک کنم» یا "
-            "«۳۰ دقیقه دیگه یادم بنداز به علی زنگ بزنم»"
-        )
-    lines = "\n".join(
-        f"{i}. {row['text']} — {reminder_when_text(row['remind_at'])}"
-        for i, row in enumerate(rows, 1)
-    )
-    return f"⏰ یادآوری‌ها\n━━━━━━━━━━━━━━\n{lines}\n\nبرای حذف، روی دکمه‌اش بزن 👇"
-
-
-def reminders_kb() -> InlineKeyboardMarkup:
-    rows = []
-    for i, row in enumerate(list_reminders(), 1):
-        rows.append(
-            [btn(f"🗑 حذف یادآوری {i}", f"reminder:delete:{row['id']}", "danger")]
-        )
-    rows.append([btn("🏠 منوی اصلی", "menu", "primary")])
-    return InlineKeyboardMarkup(rows)
-
-
-def parse_reminder(text: str) -> tuple[str, float] | None:
-    """«فردا ساعت ۹ یادم بنداز X» یا «۳۰ دقیقه دیگه یادم بنداز X» را می‌فهمد."""
-    normalized = text.translate(
-        str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
-    )
-    if "یادم بنداز" not in normalized and "یادآوری کن" not in normalized:
-        return None
-    body = re.split(r"یادم بنداز|یادآوری کن", normalized, maxsplit=1)[-1]
-    body = body.strip(" :،.-")
-    now = datetime.now(TEHRAN_TZ)
-    relative = re.search(r"(\d+)\s*(دقیقه|ساعت|روز)\s*(دیگه|دیگر|بعد)", normalized)
-    if relative:
-        amount = int(relative.group(1))
-        unit = {"دقیقه": 60, "ساعت": 3600, "روز": 86400}[relative.group(2)]
-        when = now + timedelta(seconds=amount * unit)
-        return (body or "یادآوری", when.timestamp())
-    day_offset = 0
-    if "پس‌فردا" in normalized or "پس فردا" in normalized:
-        day_offset = 2
-    elif "فردا" in normalized:
-        day_offset = 1
-    hour_match = re.search(r"ساعت\s*(\d{1,2})(?:[:٫](\d{1,2}))?", normalized)
-    if hour_match:
-        hour = int(hour_match.group(1))
-        minute = int(hour_match.group(2) or 0)
-        if hour < 12 and (
-            "عصر" in normalized or "بعدازظهر" in normalized or "شب" in normalized
-        ):
-            hour += 12
-        if hour > 23 or minute > 59:
-            return None
-        when = (now + timedelta(days=day_offset)).replace(
-            hour=hour, minute=minute, second=0, microsecond=0
-        )
-        if when <= now and day_offset == 0:
-            when += timedelta(days=1)
-        return (body or "یادآوری", when.timestamp())
-    if day_offset:
-        when = (now + timedelta(days=day_offset)).replace(
-            hour=9, minute=0, second=0, microsecond=0
-        )
-        return (body or "یادآوری", when.timestamp())
-    return None
-
-
-async def web_search(query: str, limit: int = 5) -> list[dict]:
-    """جستجو در DuckDuckGo بدون نیاز به کلید API."""
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; LOGIX-AI/1.0)"}
-    async with httpx.AsyncClient(
-        timeout=20, headers=headers, trust_env=False
-    ) as client:
-        resp = await client.get(
-            "https://html.duckduckgo.com/html/?q=" + quote_plus(query)
-        )
-        resp.raise_for_status()
-        page = resp.text
-    results = []
-    pattern = re.compile(
-        r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>'
-        r'(?:.*?class="result__snippet"[^>]*>(.*?)</a>)?',
-        re.DOTALL,
-    )
-    for match in pattern.finditer(page):
-        url = html.unescape(match.group(1))
-        if "uddg=" in url:
-            url = unquote(url.split("uddg=", 1)[1].split("&", 1)[0])
-        title = re.sub(r"<[^>]+>", "", html.unescape(match.group(2))).strip()
-        snippet = re.sub(r"<[^>]+>", "", html.unescape(match.group(3) or "")).strip()
-        if title and url.startswith("http"):
-            results.append({"title": title, "url": url, "snippet": snippet})
-        if len(results) >= limit:
-            break
-    return results
-
-
-IMAGE_MODEL_PATTERNS = (
-    "gpt-image",
-    "dall-e",
-    "dalle",
-    "flux",
-    "imagen",
-    "stable-diffusion",
-    "stable_diffusion",
-    "sdxl",
-    "sd3",
-    "midjourney",
-    "ideogram",
-    "recraft",
-    "seedream",
-    "qwen-image",
-    "nano-banana",
-    "image-generation",
-    "text-to-image",
-    "txt2img",
-    "playground-v",
-    "kandinsky",
-    "hidream",
-    "wan2",
-    "kolors",
-)
-
-
-def is_image_model_entry(entry: dict) -> bool:
-    """از روی نام و مشخصات مدل در فهرست سایت تشخیص می‌دهد عکس می‌سازد یا نه."""
-    model_id = str(entry.get("id") or "").lower()
-    if any(pattern in model_id for pattern in IMAGE_MODEL_PATTERNS):
-        return True
-    if re.search(r"(^|[-_/])image($|[-_/0-9])", model_id):
-        return True
-    architecture = entry.get("architecture") or {}
-    modality = str(architecture.get("modality") or "").lower()
-    if "image" in modality.split("->")[-1]:
-        return True
-    for key in ("output_modalities", "modalities", "capabilities", "type"):
-        value = entry.get(key)
-        text = json.dumps(value, ensure_ascii=False).lower() if value else ""
-        if "image" in text and ("output" in key or "generation" in text):
-            return True
-    return False
-
-
-async def fetch_provider_models(model) -> list[dict]:
-    """فهرست مدل‌های سایت را از مسیر /models می‌گیرد."""
-    base_url = normalize_base_url(model["base_url"])
-    async with httpx.AsyncClient(timeout=30, trust_env=False) as client:
-        resp = await client.get(f"{base_url}/models", headers=ai_headers(model))
-    if resp.status_code != 200:
-        raise AIError(
-            friendly_http_error(resp.status_code, resp.text),
-            status=resp.status_code,
-        )
-    data = resp.json()
-    items = data.get("data") if isinstance(data, dict) else data
-    return [item for item in (items or []) if isinstance(item, dict)]
-
-
-async def scan_image_models() -> tuple[list[dict], list[str]]:
-    """مدل‌های اضافه‌شده به ربات و فهرست مدل‌های سایت‌ها را برای ساخت عکس چک می‌کند."""
-    found: list[dict] = []
-    errors: list[str] = []
-
-    def add_found(image_model: str, provider: str, db_id: int) -> None:
-        if not any(item["image_model"] == image_model for item in found):
-            found.append(
-                {"image_model": image_model, "provider": provider, "db_id": db_id}
-            )
-
-    # اول خود مدل‌هایی که به ربات اضافه شده‌اند
-    for model in list_models():
-        if is_image_model_entry({"id": model["model_id"]}):
-            add_found(model["model_id"], model["provider"], model["id"])
-
-    # بعد فهرست کامل مدل‌های هر سایت
-    seen_providers = set()
-    for model in list_models():
-        provider_key = (normalize_base_url(model["base_url"]), model["api_key"])
-        if provider_key in seen_providers or not model.get("api_key"):
-            continue
-        seen_providers.add(provider_key)
-        try:
-            entries = await fetch_provider_models(model)
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"{model['provider']}: {exc}")
-            continue
-        for entry in entries:
-            if is_image_model_entry(entry):
-                add_found(str(entry.get("id")), model["provider"], model["id"])
-    return found, errors
-
-
-def added_models_image_report() -> str:
-    """می‌گوید هر مدل اضافه‌شده به ربات عکس می‌سازد یا نه."""
-    lines = []
-    for model in list_models():
-        mark = (
-            "🎨 عکس می‌سازد"
-            if is_image_model_entry({"id": model["model_id"]})
-            else "▫️ مدل متنی"
-        )
-        lines.append(f"• {model['name']} ({model['model_id']}): {mark}")
-    return "\n".join(lines)
-
-
-async def generate_image(prompt: str) -> bytes:
-    """ساخت عکس با مدل تصویری سایت فعال (سازگار با OpenAI)."""
-    image_model = get_setting("image_model").strip()
-    db_id = get_setting("image_model_db_id").strip()
-    model = get_model(int(db_id)) if db_id.isdigit() else None
-    if model is None:
-        model = active_model()
-    if model is None:
-        raise AIError("هنوز مدلی اضافه نشده است.", status=400)
-    if not image_model:
-        found, _errors = await scan_image_models()
-        if not found:
-            raise AIError(
-                "در سایت‌هایی که اضافه کرده‌ای مدل ساخت عکس پیدا نشد. "
-                "از پنل مدیریت ← «🎨 مدل ساخت عکس» دکمه تشخیص خودکار را بزن "
-                "تا نتیجه را ببینی.",
-                status=404,
-            )
-        image_model = found[0]["image_model"]
-        set_setting("image_model", image_model)
-        set_setting("image_model_db_id", str(found[0]["db_id"]))
-        model = get_model(found[0]["db_id"]) or model
-    if not (model.get("api_key") or "").strip():
-        raise AIError("کلید API مدل ساخت عکس خوانده نمی‌شود.", status=401)
-    base_url = normalize_base_url(model["base_url"])
-    async with httpx.AsyncClient(timeout=180, trust_env=False) as client:
-        resp = await client.post(
-            f"{base_url}/images/generations",
-            headers=ai_headers(model),
-            json={"model": image_model, "prompt": prompt, "n": 1},
-        )
-    if resp.status_code != 200:
-        raise AIError(
-            friendly_http_error(resp.status_code, resp.text),
-            status=resp.status_code,
-        )
-    data = resp.json()
-    items = data.get("data") or []
-    if not items:
-        raise AIError("سایت عکسی برنگرداند.", status=502)
-    first = items[0]
-    if first.get("b64_json"):
-        return base64.b64decode(first["b64_json"])
-    if first.get("url"):
-        async with httpx.AsyncClient(timeout=60, trust_env=False) as client:
-            img = await client.get(first["url"])
-            img.raise_for_status()
-            return img.content
-    raise AIError("سایت عکسی برنگرداند.", status=502)
-
-
-async def text_to_voice(text: str) -> bytes:
-    """متن فارسی را با صدای طبیعی به ویس تبدیل می‌کند."""
-    import edge_tts
-
-    clean = CODE_BLOCK_RE.sub("", format_answer(text))
-    clean = re.sub(r"[\U0001F000-\U0001FAFF☀-➿━▰▱◐◓◑◒]", "", clean)
-    clean = re.sub(r"https?://\S+", "", clean).strip()[:900]
-    if not clean:
-        raise AIError("متنی برای خواندن نیست.", status=400)
-    communicate = edge_tts.Communicate(clean, "fa-IR-DilaraNeural")
-    audio = bytearray()
-    async for chunk in communicate.stream():
-        if chunk["type"] == "audio":
-            audio.extend(chunk["data"])
-    if not audio:
-        raise AIError("ساخت صدا ناموفق بود.", status=502)
-    return bytes(audio)
-
-
-FONT_URL = (
-    "https://github.com/rastikerdar/vazirmatn/raw/master/"
-    "fonts/ttf/Vazirmatn-Regular.ttf"
-)
-
-
-async def _ensure_pdf_font() -> Path:
-    font_path = Path(DB_PATH).resolve().parent / "Vazirmatn-Regular.ttf"
-    if not font_path.exists() or font_path.stat().st_size < 10_000:
-        async with httpx.AsyncClient(
-            timeout=60, trust_env=False, follow_redirects=True
-        ) as client:
-            resp = await client.get(FONT_URL)
-            resp.raise_for_status()
-            font_path.write_bytes(resp.content)
-    return font_path
-
-
-async def make_pdf(title: str, text: str) -> bytes:
-    """از متن فارسی یک PDF زیبا و راست‌چین می‌سازد."""
-    import arabic_reshaper
-    from bidi.algorithm import get_display
-    from fpdf import FPDF
-
-    font_path = await _ensure_pdf_font()
-
-    def shape(line: str) -> str:
-        line = re.sub(r"[\U0001F000-\U0001FAFF☀-➿━▰▱◐◓◑◒]", "", line)
-        line = line.replace("1️⃣", "۱.").replace("2️⃣", "۲.").replace("3️⃣", "۳.")
-        return get_display(arabic_reshaper.reshape(line.strip()))
-
-    pdf = FPDF()
-    pdf.set_auto_page_break(auto=True, margin=15)
-    pdf.add_font("vazir", "", str(font_path))
-    pdf.add_page()
-    pdf.set_font("vazir", size=16)
-    pdf.multi_cell(pdf.epw, 10, shape(title), align="R")
-    pdf.ln(4)
-    pdf.set_font("vazir", size=12)
-    for line in format_answer(text).split("\n"):
-        if line.strip():
-            pdf.set_x(pdf.l_margin)
-            pdf.multi_cell(pdf.epw, 8, shape(line), align="R")
-        else:
-            pdf.ln(4)
-    return bytes(pdf.output())
-
-
-def cache_key(mode: str, prompt: str) -> str:
-    return hashlib.sha256(f"{mode}\n{prompt.strip()}".encode()).hexdigest()
-
-
-def cache_get(key: str, max_age: float = 6 * 3600) -> str:
-    with db() as conn:
-        row = conn.execute(
-            "SELECT answer, created_at FROM answer_cache WHERE cache_key = ?",
-            (key,),
-        ).fetchone()
-    if row and time.time() - row["created_at"] < max_age:
-        return row["answer"]
-    return ""
-
-
-def cache_put(key: str, answer: str) -> None:
-    with db() as conn:
-        conn.execute(
-            "INSERT OR REPLACE INTO answer_cache VALUES (?, ?, ?)",
-            (key, answer[:20000], time.time()),
-        )
-        conn.execute(
-            "DELETE FROM answer_cache WHERE created_at < ?",
-            (time.time() - 24 * 3600,),
-        )
-
-
-async def summarize_history(user_id: int) -> None:
-    """خلاصه گفتگوی قدیمی را می‌سازد تا ربات موضوع‌های قبلی را یادش بماند."""
-    try:
-        history = load_history(user_id, limit=30)
-        if len(history) < 20:
-            return
-        model = active_model()
-        if not model:
-            return
-        text = "\n".join(f"{m['role']}: {m['content'][:500]}" for m in history[:-8])
-        summary = await call_ai(
-            model,
-            [
-                {
-                    "role": "system",
-                    "content": "خلاصه‌نویس فارسی هستی؛ کوتاه و دقیق خلاصه کن.",
-                },
-                {
-                    "role": "user",
-                    "content": "این گفتگو را در حداکثر ۵ خط فارسی خلاصه کن؛ "
-                    f"موضوع‌ها، تصمیم‌ها و نکته‌های مهم کاربر را نگه دار:\n{text}",
-                },
-            ],
-        )
-        if summary.strip():
-            set_setting("chat_summary", summary.strip()[:1500])
-        profile = await call_ai(
-            model,
-            [
-                {
-                    "role": "system",
-                    "content": "از گفتگو، سلیقه و سبک کاربر را یاد می‌گیری.",
-                },
-                {
-                    "role": "user",
-                    "content": "از این گفتگو در حداکثر ۵ خط فارسی بنویس کاربر "
-                    "چه سبک پاسخی دوست دارد، چه چیزهایی می‌سازد و چه "
-                    f"ترجیح‌هایی دارد:\n{text}",
-                },
-            ],
-        )
-        if profile.strip():
-            set_setting("user_profile", profile.strip()[:1200])
-    except Exception:
-        logger.exception("History summary failed")
-
-
-async def fetch_page_text(url: str, limit: int = 1800) -> str:
-    """متن اصلی یک صفحه وب را برای پاسخ دقیق‌تر می‌خواند."""
-    try:
-        if not is_safe_public_url(url):
-            return ""
-        headers = {"User-Agent": "Mozilla/5.0 (compatible; LOGIX-AI/1.0)"}
-        async with httpx.AsyncClient(
-            timeout=15, headers=headers, trust_env=False, follow_redirects=True
-        ) as client:
-            resp = await client.get(url)
-            resp.raise_for_status()
-            page = resp.text[:300_000]
-        page = re.sub(
-            r"<(script|style|nav|header|footer)[^>]*>.*?</\1>",
-            " ",
-            page,
-            flags=re.DOTALL | re.IGNORECASE,
-        )
-        text = re.sub(r"<[^>]+>", " ", page)
-        text = html.unescape(re.sub(r"\s+", " ", text)).strip()
-        return text[:limit]
-    except Exception:  # noqa: BLE001
-        return ""
-
-
-def health_text() -> str:
-    models = list_models()
-    broken = [m for m in models if not m.get("api_key")]
-    uptime_min = int((time.time() - START_TIME) // 60)
-    db_size = (
-        human_size(Path(DB_PATH).stat().st_size) if Path(DB_PATH).exists() else "—"
-    )
-    with db() as conn:
-        reminders = conn.execute(
-            "SELECT COUNT(*) AS c FROM reminders WHERE done = 0"
-        ).fetchone()["c"]
-        cached = conn.execute("SELECT COUNT(*) AS c FROM answer_cache").fetchone()["c"]
-    return (
-        "🩺 سلامت ربات LOGIX AI\n"
-        "━━━━━━━━━━━━━━\n"
-        f"✅ وضعیت: روشن و سالم\n"
-        f"⏱ زمان روشن‌بودن: {fa_digits(uptime_min)} دقیقه\n"
-        f"🤖 مدل‌ها: {fa_digits(len(models))} مدل"
-        + (f" (⚠️ {fa_digits(len(broken))} کلید خوانده نمی‌شود)" if broken else " ✅")
-        + "\n"
-        f"📁 پروژه‌ها: {fa_digits(len(list_projects(1000)))}\n"
-        f"⏰ یادآوری فعال: {fa_digits(reminders)}\n"
-        f"⚡ پاسخ کش‌شده: {fa_digits(cached)}\n"
-        f"💾 دیتابیس: {db_size}\n"
-        f"💾 آخرین بکاپ: {get_setting('last_backup') or '—'}\n"
-        "🔔 نگهبان مدل‌ها: "
-        + ("روشن ✅" if get_setting("watchdog") != "off" else "خاموش ⛔")
-        + "\n💾 بکاپ خودکار هفتگی: "
-        + ("روشن ✅" if get_setting("auto_backup") == "on" else "خاموش")
-    )
-
-
-async def auto_backup_loop(bot) -> None:
-    """هر هفته خودش فایل بکاپ را برای مالک می‌فرستد."""
-    while True:
-        await asyncio.sleep(3600)
-        try:
-            if get_setting("auto_backup") != "on":
-                continue
-            last = float(get_setting("auto_backup_at") or 0)
-            if time.time() - last < 7 * 24 * 3600:
-                continue
-            data = make_backup_bytes()
-            await bot.send_document(
-                chat_id=ADMIN_ID,
-                document=io.BytesIO(data),
-                filename="logix-backup.db",
-                caption="💾 بکاپ خودکار هفتگی LOGIX AI",
-            )
-            set_setting("auto_backup_at", str(time.time()))
-            set_setting("last_backup", datetime.now().strftime("%Y-%m-%d %H:%M"))
-        except Exception:
-            logger.exception("Auto backup failed")
-
-
-def is_safe_public_url(url: str) -> bool:
-    host = (urlparse(url or "").hostname or "").lower()
-    if host in ("localhost", "127.0.0.1", "::1"):
-        return False
-    return validate_base_url(url) is None
-
-
-async def agent_team(prompt: str, progress=None) -> tuple[str, str]:
-    """تیم حرفه‌ای ایجنت‌ها: مدیر، معمار، طراح، کدنویس، امنیت، تست و بازبین."""
-
-    async def stage(text: str) -> None:
-        if progress:
-            try:
-                await progress(text)
-            except Exception:  # noqa: BLE001
-                logger.debug("Agent progress update failed")
-
-    model = active_model()
-    if not model:
-        raise AIError("اول از پنل مدیریت یک مدل اضافه کن.", status=400)
-
-    async def ask(role: str, task: str) -> str:
-        return await call_ai(
-            model,
-            [
-                {"role": "system", "content": role},
-                {"role": "user", "content": task},
-            ],
-        )
-
-    await stage("👔 مدیر پروژه در حال تحلیل درخواست و تقسیم کار است...")
-    plan = await ask(
-        "مدیر ارشد پروژه نرم‌افزاری هستی. فارسی، دقیق و ساخت‌یافته بنویس.",
-        "برای این درخواست سند ساخت بده: هدف، قابلیت‌های اصلی، فایل‌ها، "
-        f"دیتابیس، دکمه‌ها و قدم‌های ساخت.\n\nدرخواست: {prompt}",
-    )
-    await stage("🏗️ معمار و 🎨 طراح رابط هم‌زمان در حال کارند...")
-    architecture, design = await asyncio.gather(
-        ask(
-            "معمار نرم‌افزار هستی. فارسی و کوتاه بنویس.",
-            f"بر اساس این برنامه، معماری فنی بده: ساختار کد، دیتابیس، "
-            f"امنیت و کارایی.\n\n{plan}",
-        ),
-        ask(
-            "طراح رابط کاربری تلگرام هستی. فارسی و کوتاه بنویس.",
-            f"بر اساس این برنامه، طراحی پیام‌ها و دکمه‌های شیشه‌ای و "
-            f"تجربه کاربری را بده.\n\n{plan}",
-        ),
-    )
-    await stage("💻 کدنویس ارشد در حال ساخت پروژه کامل است...")
-    draft = await ask(
-        SYSTEM_PROMPT,
-        f"درخواست: {prompt}\n\nبرنامه مدیر:\n{plan}\n\n"
-        f"معماری:\n{architecture}\n\nطراحی رابط:\n{design}\n\n"
-        "حالا پروژه کامل و حرفه‌ای را دقیقاً طبق این سندها بساز؛ "
-        "همه فایل‌ها با نام واقعی داخل بلوک کد باشند.",
-    )
-    await stage("🧪 تست خودکار و 🛡️ بازبینی امنیتی در حال انجام است...")
-    blocks = extract_code_blocks(draft)
-    test_ok = True
-    if blocks:
-        test_ok, report = await asyncio.to_thread(test_all_blocks, blocks)
-        if not test_ok:
-            await stage("🔧 باگ پیدا شد؛ کدنویس در حال اصلاح است...")
-            draft = await ask(
-                SYSTEM_PROMPT,
-                "این پاسخ در تست خودکار خطا داد:\n"
-                f"{report}\n\nپاسخ قبلی:\n{draft[:12000]}\n\n"
-                "نسخه کامل اصلاح‌شده را بده.",
-            )
-            blocks = extract_code_blocks(draft)
-            if blocks:
-                test_ok, _report = await asyncio.to_thread(test_all_blocks, blocks)
-    security = await ask(
-        "متخصص امنیت نرم‌افزار هستی. فارسی و کوتاه بنویس.",
-        "این پروژه را از نظر امنیت بررسی کن و در حداکثر ۴ خط نتیجه را بگو "
-        f"(نکته مهم یا تأیید امنیت):\n{draft[:8000]}",
-    )
-    await stage("🔍 بازبین نهایی در حال نمره‌دادن به پروژه است...")
-    review = await ask(
-        "بازبین ارشد کیفیت هستی. فارسی، کوتاه و صادقانه نظر بده.",
-        "این پروژه ساخته شده است. اول یک نمره کیفیت از ۱۰۰ بده "
-        "(به شکل: ⭐ نمره کیفیت: ۹۰ از ۱۰۰)، بعد در حداکثر ۴ خط بگو "
-        f"چه ساخته شد و قدم بعدی کاربر چیست:\n{draft[:6000]}",
-    )
-    summary = (
-        "🤖 تیم ایجنت‌ها پروژه را تحویل داد\n"
-        "━━━━━━━━━━━━━━\n"
-        f"👔 مدیر پروژه:\n{format_answer(plan)}\n\n"
-        f"🏗️ معمار:\n{format_answer(architecture)}\n\n"
-        f"🎨 طراح رابط:\n{format_answer(design)}\n\n"
-        f"🧪 تست خودکار: {'✅ سالم' if test_ok else '⚠️ با هشدار تحویل شد'}\n\n"
-        f"🛡️ امنیت:\n{format_answer(security)}\n\n"
-        f"🔍 بازبین نهایی:\n{format_answer(review)}"
-    )
-    return summary, draft
-
-
-async def build_website(prompt: str) -> str:
-    """از یک جمله، یک سایت کامل تک‌فایل HTML می‌سازد."""
-    model = active_model()
-    if not model:
-        raise AIError("اول از پنل مدیریت یک مدل اضافه کن.", status=400)
-    answer = await call_ai(
-        model,
-        [
-            {
-                "role": "system",
-                "content": "طراح و برنامه‌نویس وب حرفه‌ای هستی. فقط کد بده.",
-            },
-            {
-                "role": "user",
-                "content": "یک سایت کامل و زیبا به صورت یک فایل HTML تنها بساز "
-                "(CSS و JavaScript داخل همان فایل، راست‌چین و فارسی، واکنش‌گرا "
-                "برای موبایل، رنگ‌بندی شیک و مدرن، بدون نیاز به اینترنت).\n"
-                f"موضوع سایت: {prompt}\n"
-                "فقط یک بلوک کد html بده و هیچ توضیحی ننویس.",
-            },
-        ],
-    )
-    blocks = extract_code_blocks(answer)
-    for lang, code in blocks:
-        if lang.lower() in ("html", "") and "<html" in code.lower():
-            return code
-    if "<html" in answer.lower():
-        return answer[
-            answer.lower().index("<!doctype")
-            if "<!doctype" in answer.lower()
-            else answer.lower().index("<html") :
-        ]
-    raise AIError("مدل سایت معتبر نساخت؛ دوباره تلاش کن.", status=502)
-
-
-async def github_push_project(project) -> str:
-    """فایل‌های پروژه را داخل ریپازیتوری GitHub کاربر ذخیره می‌کند."""
-    token = decrypt_secret(get_setting("github_token") or "")
-    repo = (get_setting("github_repo") or "").strip()
-    if not token or "/" not in repo:
-        raise AIError(
-            "اول از بخش قابلیت‌ها ← اتصال GitHub، توکن و ریپازیتوری را تنظیم کن.",
-            status=400,
-        )
-    files = project_files(project)
-    if not files:
-        raise AIError("این پروژه فایلی ندارد.", status=400)
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/vnd.github+json",
-    }
-    pushed = []
-    async with httpx.AsyncClient(timeout=60, trust_env=False) as client:
-        for item in files:
-            name = item.get("filename") or "code.txt"
-            content = item.get("code") or ""
-            url = f"https://api.github.com/repos/{repo}/contents/{quote(name)}"
-            sha = None
-            existing = await client.get(url, headers=headers)
-            if existing.status_code == 200:
-                sha = existing.json().get("sha")
-            payload = {
-                "message": f"LOGIX AI: {project['title']}",
-                "content": base64.b64encode(content.encode()).decode(),
-            }
-            if sha:
-                payload["sha"] = sha
-            resp = await client.put(url, headers=headers, json=payload)
-            if resp.status_code not in (200, 201):
-                raise AIError(
-                    f"GitHub خطا داد ({resp.status_code}): {resp.text[:200]}",
-                    status=resp.status_code,
-                )
-            pushed.append(name)
-    return (
-        f"🐙 پروژه به GitHub ارسال شد\n━━━━━━━━━━━━━━\n"
-        f"📦 ریپازیتوری: {repo}\n"
-        f"📁 فایل‌ها: {fa_digits(len(pushed))} فایل\n"
-        + "\n".join(f"▫️ {name}" for name in pushed)
-        + f"\n\n🌐 مشاهده (https://github.com/{repo})"
-    )
-
-
-async def deploy_prepare(project, bot_token: str) -> str:
-    """ربات پروژه را در تلگرام آماده انتشار می‌کند: بررسی توکن و تنظیم پروفایل."""
-    base = f"https://api.telegram.org/bot{bot_token}"
-    async with httpx.AsyncClient(timeout=30, trust_env=False) as client:
-        me = await client.get(f"{base}/getMe")
-        data = (
-            me.json()
-            if me.headers.get("content-type", "").startswith("application/json")
-            else {}
-        )
-        if not data.get("ok"):
-            raise AIError("توکن ربات معتبر نیست؛ از BotFather دوباره بگیر.", status=400)
-        username = data["result"].get("username", "")
-        await client.post(
-            f"{base}/setMyCommands",
-            json={
-                "commands": [
-                    {"command": "start", "description": "شروع ربات"},
-                    {"command": "help", "description": "راهنما"},
-                ]
-            },
-        )
-        await client.post(
-            f"{base}/setMyDescription",
-            json={"description": f"🤖 {project['title']} — ساخته‌شده با LOGIX AI ✨"},
-        )
-        await client.post(
-            f"{base}/setMyShortDescription",
-            json={"short_description": f"🤖 {project['title']}"[:120]},
-        )
-    return (
-        "🚀 ربات آماده انتشار شد\n"
-        "━━━━━━━━━━━━━━\n"
-        f"🤖 ربات: @{username}\n"
-        "✅ توکن بررسی شد و پروفایل و دستورهای ربات تنظیم شد.\n\n"
-        "📌 قدم آخر: زیپ همین پروژه را در Wispbyte آپلود کن، توکن و آیدی "
-        "خودت را در main.py بگذار و سرور را روشن کن؛ رباتت آنلاین می‌شود."
-    )
-
-
-async def reminder_loop(bot) -> None:
-    """هر ۳۰ ثانیه یادآوری‌های رسیده را می‌فرستد."""
-    while True:
-        try:
-            now = time.time()
-            with db() as conn:
-                due = conn.execute(
-                    "SELECT * FROM reminders WHERE done = 0 AND remind_at <= ?",
-                    (now,),
-                ).fetchall()
-                for row in due:
-                    conn.execute(
-                        "UPDATE reminders SET done = 1 WHERE id = ?", (row["id"],)
-                    )
-            for row in due:
-                await bot.send_message(ADMIN_ID, f"⏰ یادآوری:\n\n{row['text']}")
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("Reminder loop failed")
-        await asyncio.sleep(30)
-
-
-async def watchdog_loop(bot) -> None:
-    """هر ۶ ساعت مدل‌ها را تست می‌کند و خرابی جدید را خبر می‌دهد."""
-    await asyncio.sleep(600)
-    while True:
-        try:
-            if get_setting("watchdog") != "off":
-                for model in list_models():
-                    ok, _report = await test_model_connection(model)
-                    key = f"watchdog_ok_{model['id']}"
-                    previous = get_setting(key)
-                    set_setting(key, "1" if ok else "0")
-                    if not ok and previous != "0":
-                        await bot.send_message(
-                            ADMIN_ID,
-                            f"🔔 نگهبان مدل‌ها\n\n⚠️ مدل «{model['name']}» "
-                            f"({model['model_id']}) الان پاسخ نمی‌دهد.\n"
-                            "از پنل مدیریت تستش کن؛ تا درست شدنش ربات از "
-                            "مدل‌های دیگر استفاده می‌کند.",
-                        )
-                    elif ok and previous == "0":
-                        await bot.send_message(
-                            ADMIN_ID,
-                            f"🔔 نگهبان مدل‌ها\n\n✅ مدل «{model['name']}» "
-                            "دوباره سالم شد.",
-                        )
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("Watchdog loop failed")
-        await asyncio.sleep(6 * 3600)
-
-
-def _callback_id(data: str) -> int:
-    """شناسه عددی انتهای کال‌بک را امن می‌خواند؛ نامعتبر یعنی صفر."""
-    try:
-        return max(int(data.rsplit(":", 1)[-1]), 0)
-    except (ValueError, IndexError):
-        return 0
-
-
-async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_admin(update):
-        return await deny(update)
-    query = update.callback_query
-    data = query.data or ""
-    await query.answer()
-
-    try:
-        if data == "menu":
-            await show_menu(update, context)
-
-        elif data == "features":
-            context.user_data.pop("flow", None)
-            await query.edit_message_text(features_text(), reply_markup=features_kb())
-
-        elif data.startswith("mode:"):
-            mode = data.split(":", 1)[1]
-            context.user_data["mode"] = mode
-            context.user_data.pop("flow", None)
-            prompts = {
-                "write": "💻 چه کدی برایت بنویسم؟\n\n"
-                "به زبان ساده بگو برنامه یا رباتت قرار است چه کاری انجام دهد.\n"
-                "مثال: «یک ربات تلگرامی پایتون بساز که هر روز قیمت دلار را بفرستد»",
-                "debug": "🐞 کدت را بفرست تا تست و اصلاحش کنم.\n\n"
-                "می‌توانی کد را همین‌جا پیست کنی یا فایلش را ارسال کنی.",
-                "chat": "💬 سؤال کدنویسی‌ات را بپرس.",
-                "file": "📎 فایلت را بفرست؛ هر فرمتی باشد قبول است.\n\n"
-                "اگر توضیحی داری، زیر فایل (کپشن) بنویس.",
-            }
-            await query.edit_message_text(
-                prompts.get(mode, prompts["chat"]),
-                reply_markup=InlineKeyboardMarkup(
-                    [[btn("🏠 منوی اصلی", "menu", "primary")]]
-                ),
-            )
-
-        elif data == "admin":
-            context.user_data.pop("flow", None)
-            await query.edit_message_text(admin_text(), reply_markup=admin_kb())
-
-        elif data == "models":
-            context.user_data.pop("flow", None)
-            models = list_models()
-            text = (
-                "🤖 مدل‌های من\n━━━━━━━━━━━━━━\n"
-                + (
-                    "\n".join(
-                        f"{'✅' if m['is_active'] else '▫️'} {m['name']} | {m['model_id']}"
-                        for m in models
-                    )
-                    if models
-                    else "هنوز مدلی اضافه نشده است."
-                )
-                + "\n\nروی هر مدل بزن تا ویرایش، تست، فعال یا حذفش کنی 👇"
-            )
-            await query.edit_message_text(text, reply_markup=models_kb())
-
-        elif data == "model:add":
-            await start_add_model(query, context)
-
-        elif data.startswith("provider:"):
-            key = data.split(":", 1)[1]
-            name, url = PROVIDERS.get(key, PROVIDERS["custom"])
-            flow = {
-                "step": "name",
-                "provider_key": key,
-                "provider": name,
-                "base_url": url,
-            }
-            context.user_data["flow"] = flow
-            await query.edit_message_text(
-                f"➕ افزودن مدل از {name}\n━━━━━━━━━━━━━━\n"
-                "۱) یک اسم برای این مدل بنویس و بفرست.\n"
-                "مثال: مدل اصلی من",
-                reply_markup=InlineKeyboardMarkup(
-                    [[btn("❌ انصراف", "admin", "danger")]]
-                ),
-            )
-
-        elif data == "model:retest_pending":
-            await finish_add_model(update, context)
-
-        elif data == "model:save_pending":
-            await finish_add_model(update, context, save_anyway=True)
-
-        elif data == "model:test_active":
-            model = active_model()
-            if not model:
-                await query.edit_message_text(
-                    "⚠️ هنوز مدلی اضافه نشده است.", reply_markup=admin_kb()
-                )
-            else:
-                await query.edit_message_text(f"🧪 در حال تست مدل «{model['name']}»...")
-                ok, report = await test_model_connection(model)
-                await query.edit_message_text(
-                    f"🤖 {model['name']} | {model['model_id']}\n\n{report}",
-                    reply_markup=model_detail_kb(model["id"]),
-                    link_preview_options=NO_PREVIEW,
-                )
-
-        elif data == "model:delete_list":
-            if not list_models():
-                await query.edit_message_text(
-                    "⚠️ مدلی برای حذف وجود ندارد.", reply_markup=admin_kb()
-                )
-            else:
-                await query.edit_message_text(
-                    "🗑 کدام مدل حذف شود؟", reply_markup=models_kb(action="delete")
-                )
-
-        elif data.startswith("model:editfield:"):
-            parts = data.split(":")
-            model_id = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
-            field = parts[3] if len(parts) > 3 else ""
-            model = get_model(model_id)
-            if not model or field not in EDIT_FIELD_INFO:
-                await query.edit_message_text(
-                    "⚠️ این مدل پیدا نشد.", reply_markup=models_kb()
-                )
-            elif field == "provider":
-                rows, row = [], []
-                for key, (name, _url) in PROVIDERS.items():
-                    row.append(
-                        btn(
-                            name,
-                            f"model:setprovider:{model_id}:{key}",
-                            "success" if key == "custom" else "primary",
-                        )
-                    )
-                    if len(row) == 2:
-                        rows.append(row)
-                        row = []
-                if row:
-                    rows.append(row)
-                rows.append(
-                    [btn("↩️ برگشت به ویرایش", f"model:edit:{model_id}", "danger")]
-                )
-                await query.edit_message_text(
-                    "🏢 سرویس‌دهنده جدید مدل را انتخاب کن:\n\n"
-                    "با انتخاب هر سایت، آدرس API مدل هم خودکار آدرس همان سایت می‌شود؛ "
-                    "«سایت دیگر» آدرس فعلی را نگه می‌دارد تا خودت عوضش کنی.",
-                    reply_markup=InlineKeyboardMarkup(rows),
-                )
-            else:
-                label, prompt = EDIT_FIELD_INFO[field]
-                current = (
-                    mask_key(model["api_key"])
-                    if field == "api_key"
-                    else str(model.get(field, ""))
-                )
-                context.user_data["flow"] = {
-                    "step": "edit_field",
-                    "model_id": model_id,
-                    "field": field,
-                }
-                await query.edit_message_text(
-                    f"{label}\n━━━━━━━━━━━━━━\nمقدار فعلی: {current}\n\n{prompt}",
-                    reply_markup=InlineKeyboardMarkup(
-                        [[btn("❌ انصراف", f"model:edit:{model_id}", "danger")]]
-                    ),
-                )
-
-        elif data.startswith("model:setprovider:"):
-            parts = data.split(":")
-            model_id = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
-            key = parts[3] if len(parts) > 3 else "custom"
-            model = get_model(model_id)
-            if not model:
-                await query.edit_message_text(
-                    "⚠️ این مدل پیدا نشد.", reply_markup=models_kb()
-                )
-            else:
-                name, url = PROVIDERS.get(key, PROVIDERS["custom"])
-                update_model_field(model_id, "provider", name)
-                if url:
-                    update_model_field(model_id, "base_url", url)
-                model = get_model(model_id)
-                await query.edit_message_text(
-                    f"✅ سرویس‌دهنده مدل به «{name}» تغییر کرد.\n\n"
-                    + edit_model_text(model),
-                    reply_markup=edit_model_kb(model_id),
-                )
-
-        elif data.startswith("model:edit:"):
-            context.user_data.pop("flow", None)
-            model = get_model(_callback_id(data))
-            if model:
-                await query.edit_message_text(
-                    edit_model_text(model), reply_markup=edit_model_kb(model["id"])
-                )
-            else:
-                await query.edit_message_text(
-                    "⚠️ این مدل پیدا نشد.", reply_markup=models_kb()
-                )
-
-        elif data.startswith("model:view:"):
-            model = get_model(_callback_id(data))
-            if model:
-                await query.edit_message_text(
-                    model_detail_text(model), reply_markup=model_detail_kb(model["id"])
-                )
-            else:
-                await query.edit_message_text(
-                    "⚠️ این مدل پیدا نشد.", reply_markup=models_kb()
-                )
-
-        elif data.startswith("model:test:"):
-            model = get_model(_callback_id(data))
-            if not model:
-                await query.edit_message_text(
-                    "⚠️ این مدل پیدا نشد.", reply_markup=models_kb()
-                )
-            else:
-                await query.edit_message_text(f"🧪 در حال تست مدل «{model['name']}»...")
-                _ok, report = await test_model_connection(model)
-                await query.edit_message_text(
-                    f"🤖 {model['name']} | {model['model_id']}\n\n{report}",
-                    reply_markup=model_detail_kb(model["id"]),
-                    link_preview_options=NO_PREVIEW,
-                )
-
-        elif data.startswith("model:activate:"):
-            model_id = _callback_id(data)
-            activate_model(model_id)
-            model = get_model(model_id)
-            await query.edit_message_text(
-                f"✅ مدل «{model['name']}» فعال شد و از این به بعد پاسخ‌ها با همین مدل است.",
-                reply_markup=model_detail_kb(model_id),
-            )
-
-        elif data.startswith("model:delete_confirm:"):
-            model_id = _callback_id(data)
-            model = get_model(model_id)
-            name = model["name"] if model else ""
-            delete_model(model_id)
-            await query.edit_message_text(
-                f"🗑 مدل «{name}» حذف شد.",
-                reply_markup=models_kb() if list_models() else admin_kb(),
-            )
-
-        elif data.startswith("model:delete:"):
-            model_id = _callback_id(data)
-            model = get_model(model_id)
-            if not model:
-                await query.edit_message_text(
-                    "⚠️ این مدل پیدا نشد.", reply_markup=models_kb()
-                )
-            else:
-                await query.edit_message_text(
-                    f"⚠️ مطمئنی مدل «{model['name']}» حذف شود؟\n"
-                    "کلید API آن هم از ربات پاک می‌شود.",
-                    reply_markup=InlineKeyboardMarkup(
-                        [
-                            [
-                                btn(
-                                    "🗑 بله، حذف کن",
-                                    f"model:delete_confirm:{model_id}",
-                                    "danger",
-                                ),
-                                btn("↩️ نه، برگرد", f"model:view:{model_id}", "success"),
-                            ]
-                        ]
-                    ),
-                )
-
-        elif data.startswith("project:versions:"):
-            root_id = _callback_id(data)
-            versions = project_versions(root_id)
-            if not versions:
-                await query.edit_message_text(
-                    "⚠️ این پروژه پیدا نشد.", reply_markup=projects_kb()
-                )
-            else:
-                rows = [
-                    [
-                        btn(
-                            f"🗂 نسخه {v['version']} | {v['created_at']}",
-                            f"project:view:{v['id']}",
-                            "success" if v is versions[-1] else "primary",
-                        )
-                    ]
-                    for v in versions
-                ]
-                rows.append(
-                    [
-                        btn("📁 همه پروژه‌ها", "projects", "primary"),
-                        btn("🏠 منوی اصلی", "menu", "primary"),
-                    ]
-                )
-                await query.edit_message_text(
-                    f"🗂 نسخه‌های «{versions[0]['title']}»\n"
-                    "روی هر نسخه بزن تا ببینی یا دانلودش کنی 👇",
-                    reply_markup=InlineKeyboardMarkup(rows),
-                )
-
-        elif data == "backup":
-            data_bytes = await asyncio.to_thread(make_backup_bytes)
-            stamp = datetime.now().strftime("%Y%m%d-%H%M")
-            await query.message.chat.send_document(
-                document=io.BytesIO(data_bytes),
-                filename=f"logix-backup-{stamp}.db",
-                caption=(
-                    "💾 بکاپ دیتابیس LOGIX AI\n"
-                    "مدل‌ها، پروژه‌ها و آمار داخل این فایل است و کلیدهای API "
-                    "به صورت رمزنگاری‌شده ذخیره شده‌اند؛ با این حال فایل را "
-                    "جای امن نگه دار و برای کسی نفرست.\n"
-                    "برای بازگردانی، از پنل مدیریت دکمه «📥 افزودن بکاپ» را بزن و همین فایل را بفرست."
-                ),
-            )
-
-        elif data == "backup:restore_start":
-            context.user_data["flow"] = {"step": "awaiting_backup"}
-            await query.edit_message_text(
-                "📥 افزودن بکاپ\n━━━━━━━━━━━━━━\n"
-                "فایل بکاپی که قبلاً از ربات گرفتی (با پسوند .db) را همین‌جا "
-                "به صورت فایل بفرست.\n\n"
-                "⚠️ بعد از تأیید تو، مدل‌ها، پروژه‌ها، حافظه و آمار فعلی با "
-                "محتوای بکاپ جایگزین می‌شوند.",
-                reply_markup=InlineKeyboardMarkup(
-                    [[btn("❌ انصراف", "admin", "danger")]]
-                ),
-            )
-
-        elif data == "backup:restore_confirm":
-            pending = context.user_data.pop("pending_restore", None)
-            if not pending:
-                await query.edit_message_text(
-                    "⚠️ فایل بکاپی در انتظار نیست؛ آن را دوباره بفرست.",
-                    reply_markup=admin_kb(),
-                )
-            else:
-                ok, message = await asyncio.to_thread(restore_database, pending)
-                await query.edit_message_text(
-                    ("✅ " if ok else "❌ ") + message, reply_markup=admin_kb()
-                )
-
-        elif data == "backup:restore_cancel":
-            context.user_data.pop("pending_restore", None)
-            await query.edit_message_text(
-                "↩️ بازگردانی لغو شد؛ دیتابیس فعلی دست نخورده ماند.",
-                reply_markup=admin_kb(),
-            )
-
-        elif data == "templates":
-            context.user_data.pop("flow", None)
-            context.user_data.pop("template_flow", None)
-            await query.edit_message_text(templates_text(), reply_markup=templates_kb())
-
-        elif data.startswith("template:start:"):
-            key = data.rsplit(":", 1)[1]
-            if key not in TEMPLATES:
-                await query.edit_message_text(
-                    templates_text(), reply_markup=templates_kb()
-                )
-            else:
-                flow = start_template_flow(key)
-                context.user_data["template_flow"] = flow
-                text, kb = template_question_view(flow)
-                await query.edit_message_text(text, reply_markup=kb)
-
-        elif data.startswith("template:answer:"):
-            flow = context.user_data.get("template_flow")
-            question = current_template_question(flow) if flow else None
-            if not flow or not question or not question[3]:
-                await query.edit_message_text(
-                    templates_text(), reply_markup=templates_kb()
-                )
-            else:
-                index = _callback_id(data)
-                value = question[3][index] if 0 <= index < len(question[3]) else ""
-                if answer_template(flow, value):
-                    text, kb = template_summary_view(flow)
-                else:
-                    text, kb = template_question_view(flow)
-                await query.edit_message_text(text, reply_markup=kb)
-
-        elif data == "template:build":
-            flow = context.user_data.pop("template_flow", None)
-            if not flow:
-                await query.edit_message_text(
-                    templates_text(), reply_markup=templates_kb()
-                )
-            else:
-                template = TEMPLATES[flow["template"]]
-                name = flow["answers"].get("name", "")
-                context.user_data["mode"] = "write"
-                await process_ai_request(
-                    update,
-                    context,
-                    build_template_prompt(flow),
-                    "write",
-                    project_title=f"{template['title']} {name}".strip()[:60],
-                    history_prompt=f"ساخت {template['title']} {name}".strip(),
-                )
-
-        elif data == "stats":
-            context.user_data.pop("flow", None)
-            await query.edit_message_text(
-                stats_text(),
-                reply_markup=InlineKeyboardMarkup(
-                    [
-                        [
-                            btn("👑 پنل مدیریت", "admin", "primary"),
-                            btn("🏠 منوی اصلی", "menu", "success"),
-                        ]
-                    ]
-                ),
-            )
-
-        elif data == "projects":
-            context.user_data.pop("flow", None)
-            await query.edit_message_text(projects_text(), reply_markup=projects_kb())
-
-        elif data.startswith("project:view:"):
-            project = get_project(_callback_id(data))
-            if project:
-                await query.edit_message_text(
-                    project_detail_text(project),
-                    reply_markup=project_detail_kb(project["id"]),
-                )
-            else:
-                await query.edit_message_text(
-                    "⚠️ این پروژه پیدا نشد.", reply_markup=projects_kb()
-                )
-
-        elif data.startswith("project:download:"):
-            project = get_project(_callback_id(data))
-            if not project:
-                await query.edit_message_text(
-                    "⚠️ این پروژه پیدا نشد.", reply_markup=projects_kb()
-                )
-            else:
-                for item in project_files(project):
-                    await query.message.chat.send_document(
-                        document=io.BytesIO((item.get("code") or "").encode("utf-8")),
-                        filename=item.get("filename") or "code.txt",
-                        caption=f"💻 {item.get('filename')} | {project['title'][:60]}",
-                    )
-
-        elif data.startswith("project:zip:"):
-            project = get_project(_callback_id(data))
-            if not project:
-                await query.edit_message_text(
-                    "⚠️ این پروژه پیدا نشد.", reply_markup=projects_kb()
-                )
-            else:
-                await query.message.chat.send_document(
-                    document=io.BytesIO(make_project_zip(project)),
-                    filename=f"logix-project-{project['id']}.zip",
-                    caption=f"🗜 {project['title'][:80]}",
-                )
-
-        elif data.startswith("project:delete_confirm:"):
-            project_id = _callback_id(data)
-            project = get_project(project_id)
-            title = project["title"] if project else ""
-            delete_project(project_id)
-            await query.edit_message_text(
-                f"🗑 پروژه «{title}» حذف شد.", reply_markup=projects_kb()
-            )
-
-        elif data.startswith("project:delete:"):
-            project = get_project(_callback_id(data))
-            if not project:
-                await query.edit_message_text(
-                    "⚠️ این پروژه پیدا نشد.", reply_markup=projects_kb()
-                )
-            else:
-                family = len(project_versions(project_root_id(project)))
-                extra = (
-                    f"\nهر {family} نسخه آن هم حذف می‌شود."
-                    if project["parent_id"] is None and family > 1
-                    else ""
-                )
-                await query.edit_message_text(
-                    f"⚠️ مطمئنی پروژه «{project['title']}» حذف شود؟{extra}",
-                    reply_markup=InlineKeyboardMarkup(
-                        [
-                            [
-                                btn(
-                                    "🗑 بله، حذف کن",
-                                    f"project:delete_confirm:{project['id']}",
-                                    "danger",
-                                ),
-                                btn(
-                                    "↩️ نه، برگرد",
-                                    f"project:view:{project['id']}",
-                                    "success",
-                                ),
-                            ]
-                        ]
-                    ),
-                )
-
-        elif data == "agents":
-            context.user_data["flow"] = {"step": "agents_prompt"}
-            await query.edit_message_text(
-                "🤖 تیم ایجنت‌های هوش مصنوعی\n━━━━━━━━━━━━━━\n"
-                "چه پروژه‌ای می‌خواهی؟ بگو تا تیم حرفه‌ای شروع کند:\n"
-                "👔 مدیر پروژه کار را تقسیم می‌کند\n"
-                "🏗️ معمار و 🎨 طراح هم‌زمان کار می‌کنند\n"
-                "💻 کدنویس ارشد پروژه را می‌سازد\n"
-                "🧪 تست خودکار و 🛡️ بازبینی امنیتی\n"
-                "🔍 بازبین نهایی نمره کیفیت می‌دهد",
-                reply_markup=InlineKeyboardMarkup(
-                    [[btn("❌ انصراف", "features", "danger")]]
-                ),
-            )
-
-        elif data == "website":
-            context.user_data["flow"] = {"step": "website_prompt"}
-            await query.edit_message_text(
-                "🌐 ساخت سایت از یک جمله\n━━━━━━━━━━━━━━\n"
-                "بگو چه سایتی می‌خواهی؛ مثلاً:\n"
-                "«سایت فروش کفش با صفحه محصولات و سبد خرید»\n\n"
-                "سایت کامل را به صورت فایل آماده تحویل می‌گیری.",
-                reply_markup=InlineKeyboardMarkup(
-                    [[btn("❌ انصراف", "features", "danger")]]
-                ),
-            )
-
-        elif data == "voicechat:toggle":
-            new_value = "off" if get_setting("voice_chat") == "on" else "on"
-            set_setting("voice_chat", new_value)
-            if new_value == "on":
-                set_setting("voice_reply", "on")
-            await query.edit_message_text(
-                "🎙️ مکالمه صوتی "
-                + (
-                    "روشن شد؛ ویس بفرست تا متن صدایت را بفهمم و با ویس فارسی جواب بدهم."
-                    if new_value == "on"
-                    else "خاموش شد."
-                )
-                + "\n\n"
-                + features_text(),
-                reply_markup=features_kb(),
-            )
-
-        elif data == "github":
-            repo = get_setting("github_repo") or ""
-            has_token = bool(get_setting("github_token"))
-            context.user_data["flow"] = {"step": "github_token"}
-            await query.edit_message_text(
-                "🐙 اتصال به GitHub\n━━━━━━━━━━━━━━\n"
-                + (
-                    f"✅ متصل است به: {repo}\nبرای تغییر، توکن جدید بفرست.\n\n"
-                    if has_token and repo
-                    else ""
-                )
-                + "توکن GitHub را بفرست (از GitHub ← Settings ← "
-                "Developer settings ← Personal access tokens).\n"
-                "🔐 توکن رمزنگاری‌شده ذخیره و پیامت بلافاصله پاک می‌شود.",
-                reply_markup=InlineKeyboardMarkup(
-                    [[btn("❌ انصراف", "features", "danger")]]
-                ),
-            )
-
-        elif data.startswith("project:deploy:"):
-            project_id = int(data.rsplit(":", 1)[1])
-            context.user_data["flow"] = {
-                "step": "deploy_token",
-                "project_id": project_id,
-            }
-            await query.edit_message_text(
-                "🚀 آماده‌سازی انتشار\n━━━━━━━━━━━━━━\n"
-                "توکن رباتی را که از BotFather گرفته‌ای بفرست تا بررسی کنم "
-                "و پروفایل و دستورهایش را تنظیم کنم.\n"
-                "🔐 پیام حاوی توکن بلافاصله پاک می‌شود و توکن ذخیره نمی‌شود.",
-                reply_markup=InlineKeyboardMarkup(
-                    [[btn("❌ انصراف", "projects", "danger")]]
-                ),
-            )
-
-        elif data.startswith("project:github:"):
-            project_id = int(data.rsplit(":", 1)[1])
-            project = get_project(project_id)
-            await query.edit_message_text("🐙 در حال ارسال پروژه به GitHub...")
-            try:
-                result = await github_push_project(project)
-            except Exception as exc:  # noqa: BLE001
-                await query.edit_message_text(
-                    f"❌ ارسال به GitHub ناموفق بود: {exc}",
-                    reply_markup=project_detail_kb(project_id),
-                )
-            else:
-                await query.edit_message_text(
-                    result, reply_markup=project_detail_kb(project_id)
-                )
-
-        elif data == "dashboard":
-            await query.edit_message_text(
-                dashboard_text(),
-                reply_markup=InlineKeyboardMarkup(
-                    [
-                        [btn("📊 آمار کامل مصرف", "stats", "success")],
-                        [btn("👑 پنل مدیریت", "admin", "primary")],
-                    ]
-                ),
-            )
-
-        elif data == "cache:clear":
-            with db() as conn:
-                conn.execute("DELETE FROM answer_cache")
-            await query.edit_message_text(
-                "🧹 حافظه سریع (کش پاسخ‌ها) پاک شد.\n\n" + admin_text(),
-                reply_markup=admin_kb(),
-            )
-
-        elif data == "health":
-            await query.edit_message_text(
-                health_text(),
-                reply_markup=InlineKeyboardMarkup(
-                    [[btn("👑 پنل مدیریت", "admin", "primary")]]
-                ),
-            )
-
-        elif data == "autobackup:toggle":
-            new_value = "off" if get_setting("auto_backup") == "on" else "on"
-            set_setting("auto_backup", new_value)
-            if new_value == "on":
-                set_setting("auto_backup_at", str(time.time()))
-            await query.edit_message_text(
-                "💾 بکاپ خودکار هفتگی "
-                + (
-                    "روشن شد؛ هر هفته خودش فایل بکاپ را برایت می‌فرستد."
-                    if new_value == "on"
-                    else "خاموش شد."
-                )
-                + "\n\n"
-                + admin_text(),
-                reply_markup=admin_kb(),
-            )
-
-        elif data == "voice:toggle":
-            new_value = "off" if get_setting("voice_reply") == "on" else "on"
-            set_setting("voice_reply", new_value)
-            await query.edit_message_text(
-                "🎙️ پاسخ صوتی "
-                + (
-                    "روشن شد؛ از این به بعد کنار هر پاسخ، ویس فارسی آن را هم می‌فرستم."
-                    if new_value == "on"
-                    else "خاموش شد."
-                )
-                + "\n\n"
-                + features_text(),
-                reply_markup=features_kb(),
-            )
-
-        elif data == "pdf:last":
-            answer = context.user_data.get("last_answer") or ""
-            if not answer:
-                await query.edit_message_text(
-                    "📄 هنوز پاسخی نداده‌ام که PDF کنم؛ اول یک سؤال بپرس.",
-                    reply_markup=features_kb(),
-                )
-            else:
-                await query.edit_message_text("📄 در حال ساخت PDF...")
-                try:
-                    pdf = await make_pdf(
-                        context.user_data.get("last_title") or "LOGIX AI", answer
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    await query.edit_message_text(
-                        f"❌ ساخت PDF ناموفق بود: {exc}",
-                        reply_markup=features_kb(),
-                    )
-                else:
-                    await query.message.chat.send_document(
-                        document=io.BytesIO(pdf),
-                        filename="logix-answer.pdf",
-                        caption="📄 خروجی PDF آخرین پاسخ",
-                    )
-                    await query.edit_message_text(
-                        features_text(), reply_markup=features_kb()
-                    )
-
-        elif data == "memories":
-            context.user_data.pop("flow", None)
-            await query.edit_message_text(memories_text(), reply_markup=memories_kb())
-
-        elif data.startswith("memory:delete:"):
-            delete_memory(_callback_id(data))
-            await query.edit_message_text(memories_text(), reply_markup=memories_kb())
-
-        elif data == "reminders":
-            context.user_data.pop("flow", None)
-            await query.edit_message_text(reminders_text(), reply_markup=reminders_kb())
-
-        elif data.startswith("reminder:delete:"):
-            delete_reminder(_callback_id(data))
-            await query.edit_message_text(reminders_text(), reply_markup=reminders_kb())
-
-        elif data == "websearch":
-            context.user_data["flow"] = {"step": "web_search"}
-            await query.edit_message_text(
-                "🌐 جستجوی وب\n━━━━━━━━━━━━━━\n"
-                "سؤالت را بفرست؛ اول در اینترنت جستجو می‌کنم و بعد با منبع جواب می‌دهم.\n\n"
-                "مثال: «آخرین نسخه پایتون چنده؟» یا «قیمت امروز دلار»",
-                reply_markup=InlineKeyboardMarkup(
-                    [[btn("❌ انصراف", "menu", "danger")]]
-                ),
-            )
-
-        elif data == "imagegen":
-            context.user_data["flow"] = {"step": "image_prompt"}
-            await query.edit_message_text(
-                "🎨 ساخت عکس\n━━━━━━━━━━━━━━\n"
-                "توضیح عکسی که می‌خواهی را بفرست.\n"
-                "مثال: «یک ربات بامزه که پشت کامپیوتر کد می‌نویسد، نور بنفش»\n\n"
-                "اگر سایتت مدل ساخت عکس نداشته باشد، خطا را واضح می‌گویم؛ "
-                "نام مدل عکس از پنل مدیریت قابل تنظیم است.",
-                reply_markup=InlineKeyboardMarkup(
-                    [[btn("❌ انصراف", "menu", "danger")]]
-                ),
-            )
-
-        elif data == "imagegen:model":
-            current = get_setting("image_model").strip()
-            await query.edit_message_text(
-                "🎨 مدل ساخت عکس\n━━━━━━━━━━━━━━\n"
-                + (
-                    f"مدل فعلی: {current}\n\n"
-                    if current
-                    else "هنوز مدل ساخت عکسی انتخاب نشده است.\n\n"
-                )
-                + "دکمه «🔍 تشخیص خودکار» را بزن تا خودم سایت‌هایی که اضافه "
-                "کرده‌ای را بگردم و بگویم کدام مدل‌ها عکس می‌سازند.",
-                reply_markup=InlineKeyboardMarkup(
-                    [
-                        [btn("🔍 تشخیص خودکار مدل‌های عکس", "imagegen:scan", "success")],
-                        [btn("✏️ وارد کردن دستی نام مدل", "imagegen:manual", "primary")],
-                        [btn("👑 پنل مدیریت", "admin", "primary")],
-                    ]
-                ),
-            )
-
-        elif data == "imagegen:manual":
-            current = get_setting("image_model").strip() or "gpt-image-1"
-            context.user_data["flow"] = {"step": "image_model"}
-            await query.edit_message_text(
-                "🎨 مدل ساخت عکس\n━━━━━━━━━━━━━━\n"
-                f"مدل فعلی: {current}\n\n"
-                "نام دقیق مدل ساخت عکس سایتت را بفرست.\n"
-                "مثال: gpt-image-1 یا dall-e-3 یا flux",
-                reply_markup=InlineKeyboardMarkup(
-                    [[btn("❌ انصراف", "admin", "danger")]]
-                ),
-            )
-
-        elif data == "imagegen:scan":
-            await query.edit_message_text(
-                "🔍 در حال گشتن سایت‌هایت برای پیدا کردن مدل‌های ساخت عکس..."
-            )
-            found, errors = await scan_image_models()
-            context.user_data["image_candidates"] = found
-            if found:
-                rows = [
-                    [
-                        btn(
-                            f"🎨 {item['image_model']} ({item['provider']})",
-                            f"imagegen:pick:{i}",
-                            "success",
-                        )
-                    ]
-                    for i, item in enumerate(found[:20])
-                ]
-                rows.append([btn("👑 پنل مدیریت", "admin", "primary")])
-                text = (
-                    "🎨 مدل‌های ساخت عکس پیدا شد\n━━━━━━━━━━━━━━\n"
-                    "🤖 مدل‌های خود ربات:\n"
-                    + added_models_image_report()
-                    + "\n\n🔍 مدل‌های تصویری سایت‌ها:\n"
-                    + "\n".join(
-                        f"✅ {item['image_model']} — سایت {item['provider']}"
-                        for item in found[:20]
-                    )
-                    + "\n\nروی مدلی که می‌خواهی بزن تا مدل ساخت عکس ربات شود 👇"
-                )
-                await query.edit_message_text(
-                    text, reply_markup=InlineKeyboardMarkup(rows)
-                )
-            else:
-                error_text = (
-                    "\n\n⚠️ بعضی سایت‌ها فهرست مدل ندادند:\n" + "\n".join(errors[:3])
-                    if errors
-                    else ""
-                )
-                await query.edit_message_text(
-                    "🎨 مدل ساخت عکس\n━━━━━━━━━━━━━━\n"
-                    "🤖 مدل‌های خود ربات:\n"
-                    + added_models_image_report()
-                    + "\n\nدر سایت‌هایی که اضافه کرده‌ای مدل ساخت عکسی پیدا نشد؛ "
-                    "یعنی این سایت‌ها یا مدل عکس ندارند یا فهرست مدل‌هایشان "
-                    "را نشان نمی‌دهند." + error_text,
-                    reply_markup=InlineKeyboardMarkup(
-                        [
-                            [
-                                btn(
-                                    "✏️ وارد کردن دستی نام مدل",
-                                    "imagegen:manual",
-                                    "primary",
-                                )
-                            ],
-                            [btn("👑 پنل مدیریت", "admin", "primary")],
-                        ]
-                    ),
-                )
-
-        elif data.startswith("imagegen:pick:"):
-            candidates = context.user_data.get("image_candidates") or []
-            index = _callback_id(data)
-            if index >= len(candidates):
-                await query.edit_message_text(
-                    "⚠️ این مدل دیگر در دسترس نیست؛ دوباره تشخیص خودکار را بزن.",
-                    reply_markup=admin_kb(),
-                )
-            else:
-                chosen = candidates[index]
-                set_setting("image_model", chosen["image_model"])
-                set_setting("image_model_db_id", str(chosen["db_id"]))
-                await query.edit_message_text(
-                    f"✅ مدل ساخت عکس انتخاب شد:\n🎨 {chosen['image_model']} "
-                    f"(سایت {chosen['provider']})\n\n"
-                    "حالا از منوی اصلی دکمه «🎨 ساخت عکس» را بزن و توضیحت را بفرست.",
-                    reply_markup=admin_kb(),
-                )
-
-        elif data == "watchdog:toggle":
-            new_value = "off" if get_setting("watchdog") != "off" else "on"
-            set_setting("watchdog", new_value)
-            await query.edit_message_text(
-                "🔔 نگهبان مدل‌ها "
-                + (
-                    "روشن شد؛ هر ۶ ساعت مدل‌ها را تست می‌کنم و اگر مدلی خراب شد خبرت می‌کنم."
-                    if new_value == "on"
-                    else "خاموش شد؛ دیگر مدل‌ها خودکار تست نمی‌شوند."
-                )
-                + "\n\n"
-                + admin_text(),
-                reply_markup=admin_kb(),
-            )
-
-        elif data.startswith("project:edit:"):
-            project = get_project(_callback_id(data))
-            if not project:
-                await query.edit_message_text(
-                    "⚠️ این پروژه پیدا نشد.", reply_markup=back_kb()
-                )
-            else:
-                context.user_data["flow"] = {
-                    "step": "project_edit",
-                    "project_id": project["id"],
-                }
-                await query.edit_message_text(
-                    f"✏️ ویرایش پروژه «{project['title']}»\n━━━━━━━━━━━━━━\n"
-                    "بگو چه تغییری می‌خواهی؛ نسخه جدید پروژه را می‌سازم و تست می‌کنم.\n\n"
-                    "مثال: «دکمه بازگشت به همه منوها اضافه کن»",
-                    reply_markup=InlineKeyboardMarkup(
-                        [
-                            [
-                                btn(
-                                    "❌ انصراف",
-                                    f"project:view:{project['id']}",
-                                    "danger",
-                                )
-                            ]
-                        ]
-                    ),
-                )
-
-        elif data == "clear":
-            clear_history(update.effective_user.id)
-            await query.edit_message_text(
-                "🧹 حافظه گفتگو پاک شد؛ از نو شروع می‌کنیم.",
-                reply_markup=back_kb(),
-            )
-
-        elif data == "help":
-            await query.edit_message_text(HELP_TEXT, reply_markup=back_kb())
-
-        elif data == "cancel":
-            task = context.user_data.get("active_task")
-            if task and not task.done():
-                task.cancel()
-            else:
-                context.user_data.pop("flow", None)
-                await query.edit_message_text(
-                    "❌ درخواست لغو شد.", reply_markup=back_kb()
-                )
-
-    except BadRequest as exc:
-        if "not modified" not in str(exc).lower():
-            logger.warning("Callback edit failed: %s", exc)
-
-
-# ============================================================
-# دریافت متن (مراحل افزودن مدل + درخواست کدنویسی)
-# ============================================================
-async def handle_flow_text(
-    update: Update, context: ContextTypes.DEFAULT_TYPE, text: str
-) -> bool:
-    """اگر کاربر وسط مراحل افزودن مدل است، متن را همان‌جا مصرف می‌کند."""
-    flow = context.user_data.get("flow")
-    if not flow:
-        return False
-    step = flow.get("step")
-    chat = update.effective_chat
-    cancel_row = InlineKeyboardMarkup([[btn("❌ انصراف", "admin", "danger")]])
-
-    if step == "agents_prompt":
-        context.user_data.pop("flow", None)
-        status = await chat.send_message(
-            "🤖 تیم ایجنت‌ها شروع کرد...\n👔 مدیر پروژه در حال تحلیل است"
-        )
-
-        async def show_progress(stage_text: str) -> None:
-            await status.edit_text(f"🤖 تیم ایجنت‌ها در حال کار است\n{stage_text}")
-
-        try:
-            summary, draft = await agent_team(text, progress=show_progress)
-        except Exception as exc:  # noqa: BLE001
-            await status.edit_text(
-                f"❌ تیم ایجنت‌ها ناموفق بود: {exc}", reply_markup=back_kb()
-            )
-            return True
-        await status.delete()
-        for chunk in split_text(summary):
-            await chat.send_message(chunk)
-        files = ensure_project_files(
-            code_files(extract_named_blocks(draft)), make_project_title(text, "write")
-        )
-        project_id = save_project(
-            make_project_title(text, "write"),
-            "write",
-            text,
-            draft,
-            files,
-            "",
-            (active_model() or {}).get("name", ""),
-        )
-        context.user_data["last_answer"] = draft
-        context.user_data["last_title"] = make_project_title(text, "write")
-        await deliver_answer(chat, draft, "", project_id, files=files)
-        return True
-
-    if step == "website_prompt":
-        context.user_data.pop("flow", None)
-        status = await chat.send_message("🌐 در حال ساخت سایت...")
-        try:
-            site_html = await build_website(text)
-        except Exception as exc:  # noqa: BLE001
-            await status.edit_text(
-                f"❌ ساخت سایت ناموفق بود: {exc}", reply_markup=back_kb()
-            )
-            return True
-        await status.delete()
-        project_id = save_project(
-            make_project_title(text, "write"),
-            "write",
-            text,
-            site_html,
-            [{"filename": "index.html", "code": site_html}],
-            "",
-            (active_model() or {}).get("name", ""),
-        )
-        await chat.send_document(
-            document=io.BytesIO(site_html.encode()),
-            filename="index.html",
-            caption=(
-                "🌐 سایتت آماده است\n"
-                "📱 فایل را باز کن تا سایت را ببینی؛ در پروژه‌های من هم ذخیره شد."
-            ),
-            reply_markup=project_detail_kb(project_id),
-        )
-        return True
-
-    if step == "github_token":
-        token = text.strip()
-        if len(token) < 20:
-            await chat.send_message(
-                "⚠️ این شبیه توکن GitHub نیست؛ توکن کامل را بفرست.",
-                reply_markup=InlineKeyboardMarkup(
-                    [[btn("❌ انصراف", "features", "danger")]]
-                ),
-            )
-            return True
-        set_setting("github_token", encrypt_secret(token))
-        context.user_data["flow"] = {"step": "github_repo"}
-        await chat.send_message(
-            "✅ توکن ذخیره شد.\n\nحالا اسم ریپازیتوری را به شکل "
-            "username/repo بفرست؛ مثلاً: wpjydedvj/logix-ai-bot"
-        )
-        return True
-
-    if step == "github_repo":
-        repo = text.strip().strip("/")
-        if "/" not in repo or " " in repo:
-            await chat.send_message("⚠️ قالب درست این است: username/repo\nدوباره بفرست.")
-            return True
-        context.user_data.pop("flow", None)
-        set_setting("github_repo", repo)
-        await chat.send_message(
-            f"🐙 GitHub متصل شد به {repo}\n"
-            "حالا از جزئیات هر پروژه با دکمه «🐙 ارسال به GitHub» "
-            "فایل‌هایش را مستقیم آنجا ذخیره کن.",
-            reply_markup=features_kb(),
-        )
-        return True
-
-    if step == "deploy_token":
-        project_id = flow.get("project_id")
-        context.user_data.pop("flow", None)
-        project = get_project(project_id) if project_id else None
-        status = await chat.send_message("🚀 در حال آماده‌سازی انتشار...")
-        try:
-            result = await deploy_prepare(project, text.strip())
-        except Exception as exc:  # noqa: BLE001
-            await status.edit_text(
-                f"❌ آماده‌سازی انتشار ناموفق بود: {exc}",
-                reply_markup=project_detail_kb(project_id),
-            )
-            return True
-        await status.edit_text(result, reply_markup=project_detail_kb(project_id))
-        return True
-
-    if step == "web_search":
-        context.user_data.pop("flow", None)
-        await chat.send_message("🌐 در حال جستجو در اینترنت...")
-        try:
-            results = await web_search(text)
-            pages = await asyncio.gather(
-                *(fetch_page_text(r["url"]) for r in results[:3])
-            )
-            for result, page_text in zip(results, pages, strict=False):
-                if page_text:
-                    result["snippet"] = (result["snippet"] + "\n" + page_text)[:2200]
-        except Exception as exc:  # noqa: BLE001
-            await chat.send_message(
-                f"❌ جستجو ناموفق بود: {exc}", reply_markup=back_kb()
-            )
-            return True
-        if not results:
-            await chat.send_message(
-                "🔍 نتیجه‌ای پیدا نشد؛ سؤال را جور دیگری بپرس.",
-                reply_markup=back_kb(),
-            )
-            return True
-        sources = "\n\n".join(
-            f"[{i}] {r['title']}\n{r['snippet']}\n{r['url']}"
-            for i, r in enumerate(results, 1)
-        )
-        prompt = (
-            f"سؤال کاربر: {text}\n\n"
-            "نتایج جستجوی وب:\n"
-            f"{sources}\n\n"
-            "با تکیه بر همین نتایج به فارسی و دقیقاً با این قالب زیبا جواب بده:\n"
-            "خط اول: ایموجی مناسب + عنوان کوتاه\n"
-            "بعد: 📊 خلاصه یک‌دو خطی جواب\n"
-            "بعد: 🔹 جزئیات به صورت فهرست شماره‌دار 1️⃣ 2️⃣ 3️⃣ و زیر هر مورد "
-            "جزئیاتش با ایموجی جدا\n"
-            "بعد: خط ━━━━━━━━━━━━━━\n"
-            "بعد: ⚠️ نکته یا هشدار اگر لازم بود\n"
-            "در پایان: 🔗 منابع و هر منبع در یک خط جدا به شکل 🌐 عنوان (آدرس کامل)\n"
-            "از مارک‌داون استفاده نکن. اگر نتایج جواب قطعی نمی‌دهند، صادقانه بگو."
-        )
-        await process_ai_request(update, context, prompt, "chat", history_prompt=text)
-        return True
-
-    if step == "image_prompt":
-        context.user_data.pop("flow", None)
-        status = await chat.send_message("🎨 در حال ساخت عکس...")
-        try:
-            image = await generate_image(text)
-        except Exception as exc:  # noqa: BLE001
-            await status.edit_text(
-                f"❌ ساخت عکس ناموفق بود.\n{exc}\n\n"
-                "اگر سایتت مدل ساخت عکس دارد، نام دقیقش را از پنل مدیریت "
-                "← «🎨 مدل ساخت عکس» تنظیم کن.",
-                reply_markup=back_kb(),
-            )
-            return True
-        await status.delete()
-        await chat.send_photo(
-            io.BytesIO(image),
-            caption=f"🎨 {text[:900]}",
-            reply_markup=back_kb(),
-        )
-        return True
-
-    if step == "image_model":
-        value = text.strip()
-        if not value or len(value) > 200 or any(c.isspace() for c in value):
-            await chat.send_message(
-                "⚠️ نام مدل معتبر نیست؛ آن را دقیق و بدون فاصله بفرست:",
-                reply_markup=InlineKeyboardMarkup(
-                    [[btn("❌ انصراف", "admin", "danger")]]
-                ),
-            )
-            return True
-        set_setting("image_model", value)
-        context.user_data.pop("flow", None)
-        await chat.send_message(
-            f"✅ مدل ساخت عکس شد: {value}\n\n" + admin_text(),
-            reply_markup=admin_kb(),
-        )
-        return True
-
-    if step == "project_edit":
-        project_id = int(flow.get("project_id") or 0)
-        project = get_project(project_id)
-        context.user_data.pop("flow", None)
-        if not project:
-            await chat.send_message("⚠️ این پروژه پیدا نشد.", reply_markup=back_kb())
-            return True
-        prompt = (
-            f"این پروژه قبلی کاربر است با عنوان «{project['title']}»:\n\n"
-            f"درخواست اولیه:\n{project['prompt'][:3000]}\n\n"
-            f"پاسخ و کد فعلی:\n{project['answer'][:30000]}\n\n"
-            f"تغییر خواسته‌شده:\n{text}\n\n"
-            "نسخه کامل و به‌روز پروژه را با همین تغییر تحویل بده؛ "
-            "همه فایل‌ها را کامل بنویس، نه فقط بخش تغییرکرده را."
-        )
-        await process_ai_request(
-            update,
-            context,
-            prompt,
-            "write",
-            project_title=project["title"],
-            history_prompt=f"ویرایش پروژه «{project['title']}»: {text}",
-            parent_project_id=project_id,
-        )
-        return True
-
-    if step == "edit_field":
-        model_id = int(flow.get("model_id") or 0)
-        field = str(flow.get("field") or "")
-        model = get_model(model_id)
-        back_row = InlineKeyboardMarkup(
-            [[btn("❌ انصراف", f"model:edit:{model_id}", "danger")]]
-        )
-        if not model or field not in EDIT_FIELD_INFO:
-            context.user_data.pop("flow", None)
-            await chat.send_message("⚠️ این مدل پیدا نشد.", reply_markup=models_kb())
-            return True
-        value = None
-        error = ""
-        if field == "name":
-            value = text.strip()[:60]
-            if not value:
-                error = "اسم مدل نمی‌تواند خالی باشد؛ دوباره بفرست:"
-        elif field == "model_id":
-            value = text.strip()
-            if not value or len(value) > 200 or any(c.isspace() for c in value):
-                error = "نام مدل معتبر نیست؛ آن را دقیق و بدون فاصله بفرست:"
-        elif field == "base_url":
-            value = normalize_base_url(text)
-            if "." not in value or (url_error := validate_base_url(value)):
-                error = (
-                    f"{url_error or 'آدرس API معتبر نیست.'}\n"
-                    "مثال: https://api.example.com/v1\nدوباره بفرست:"
-                )
-        elif field == "api_key":
-            value = text.strip()
-            try:
-                await update.effective_message.delete()
-            except TelegramError:
-                pass
-            if len(value) < 8 or len(value) > 500 or any(c.isspace() for c in value):
-                error = "کلید API معتبر به نظر نمی‌رسد؛ آن را دقیق و بدون فاصله بفرست:"
-        elif field == "temperature":
-            try:
-                value = float(parse_number_text(text))
-                if not 0 <= value <= 2:
-                    raise ValueError
-            except ValueError:
-                error = "دما باید عددی بین ۰ تا ۲ باشد؛ مثال: ۰٫۳\nدوباره بفرست:"
-        elif field == "max_tokens":
-            try:
-                value = int(float(parse_number_text(text)))
-                if not 256 <= value <= 65536:
-                    raise ValueError
-            except ValueError:
-                error = "حداکثر توکن باید عددی بین ۲۵۶ تا ۶۵۵۳۶ باشد؛ دوباره بفرست:"
-        if error:
-            await chat.send_message(f"⚠️ {error}", reply_markup=back_row)
-            return True
-        update_model_field(model_id, field, value)
-        context.user_data.pop("flow", None)
-        model = get_model(model_id)
-        label = EDIT_FIELD_INFO[field][0]
-        await chat.send_message(
-            f"✅ {label} مدل «{model['name']}» تغییر کرد.\n"
-            "برای اطمینان، دکمه «تست این مدل» را بزن.\n\n" + model_detail_text(model),
-            reply_markup=model_detail_kb(model_id),
-        )
-        return True
-
-    if step == "name":
-        flow["name"] = text[:60]
-        if flow.get("provider_key") == "custom":
-            flow["step"] = "base_url"
-            await chat.send_message(
-                "۲) آدرس API سایت را بفرست (Base URL).\n"
-                "مثال: https://api.example.com/v1",
-                reply_markup=cancel_row,
-            )
-        else:
-            flow["step"] = "api_key"
-            await chat.send_message(
-                "۲) کلید API خودت را بفرست.\n"
-                "🔒 پیام حاوی کلید بلافاصله از چت پاک می‌شود و کلید فقط داخل ربات می‌ماند.",
-                reply_markup=cancel_row,
-            )
-        return True
-
-    if step == "base_url":
-        url = normalize_base_url(text)
-        if "." not in url or (error := validate_base_url(url)):
-            await chat.send_message(
-                f"⚠️ {error or 'آدرس API معتبر نیست.'}\n"
-                "مثال: https://api.example.com/v1\nدوباره بفرست:",
-                reply_markup=cancel_row,
-            )
-            return True
-        flow["base_url"] = url
-        flow["step"] = "api_key"
-        await chat.send_message(
-            "۳) کلید API خودت را بفرست.\n🔒 پیام حاوی کلید بلافاصله از چت پاک می‌شود.",
-            reply_markup=cancel_row,
-        )
-        return True
-
-    if step == "api_key":
-        api_key = text.strip()
-        if len(api_key) < 8 or len(api_key) > 500 or any(c.isspace() for c in api_key):
-            try:
-                await update.effective_message.delete()
-            except TelegramError:
-                pass
-            await chat.send_message(
-                "⚠️ کلید API معتبر به نظر نمی‌رسد؛ آن را دقیق و بدون فاصله بفرست:",
-                reply_markup=cancel_row,
-            )
-            return True
-        flow["api_key"] = api_key
-        try:
-            await update.effective_message.delete()
-        except TelegramError:
-            pass
-        flow["step"] = "model_id"
-        await chat.send_message(
-            "🔑 کلید API دریافت و پیامش پاک شد.\n\n"
-            "حالا نام دقیق مدل را بفرست (همان اسمی که سایت داده).\n"
-            "مثال: gpt-4o-mini یا llama-3.3-70b-versatile",
-            reply_markup=cancel_row,
-        )
-        return True
-
-    if step == "model_id":
-        model_name = text.strip()
-        if (
-            not model_name
-            or len(model_name) > 200
-            or any(c.isspace() for c in model_name)
-        ):
-            await chat.send_message(
-                "⚠️ نام مدل معتبر نیست؛ آن را دقیق و بدون فاصله بفرست:",
-                reply_markup=cancel_row,
-            )
-            return True
-        flow["pending"] = {
-            "name": flow["name"],
-            "provider": flow["provider"],
-            "base_url": normalize_base_url(flow["base_url"]),
-            "api_key": flow["api_key"],
-            "model_id": model_name,
-        }
-        flow["step"] = "testing"
-        await finish_add_model(update, context)
-        return True
-
-    # مراحل testing / confirm_save با دکمه ادامه پیدا می‌کنند.
-    await chat.send_message("⏳ لطفاً از دکمه‌های پیام قبلی استفاده کن.")
-    return True
-
-
-async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_admin(update):
-        return await deny(update)
-    text = (update.effective_message.text or "").strip()
-    if not text:
-        return
-    flow_step = (context.user_data.get("flow") or {}).get("step")
-    if flow_step in ("github_token", "deploy_token"):
-        try:
-            await update.effective_message.delete()
-        except TelegramError:
-            pass
-    if await handle_flow_text(update, context, text):
-        return
-
-    template_flow = context.user_data.get("template_flow")
-    if template_flow:
-        question = current_template_question(template_flow)
-        if question and not question[3]:  # سؤال متن آزاد قالب
-            if answer_template(template_flow, text):
-                view_text, kb = template_summary_view(template_flow)
-            else:
-                view_text, kb = template_question_view(template_flow)
-            await update.effective_message.reply_text(view_text, reply_markup=kb)
-            return
-
-    memory_match = re.match(
-        r"^(?:یادت باشه|یاد بماند|به خاطر بسپار|یادداشت کن)[:،\s]*(.+)$",
-        text,
-        re.DOTALL,
-    )
-    if memory_match:
-        note = memory_match.group(1).strip()
-        if note:
-            add_memory(note)
-            await update.effective_message.reply_text(
-                f"🧠 یادم ماند:\n{note}\n\n"
-                "از دکمه «🧠 حافظه من» در منوی اصلی می‌توانی ببینیش یا حذفش کنی.",
-                reply_markup=back_kb(),
-            )
-            return
-
-    reminder = parse_reminder(text)
-    if reminder:
-        body, when = reminder
-        add_reminder(body, when)
-        await update.effective_message.reply_text(
-            f"⏰ چشم، یادآوری ثبت شد:\n{body}\n📅 {reminder_when_text(when)}",
-            reply_markup=back_kb(),
-        )
-        return
-    if "یادم بنداز" in text or "یادآوری کن" in text:
-        await update.effective_message.reply_text(
-            "⏰ زمان یادآوری را نفهمیدم. این‌طوری بگو:\n"
-            "«فردا ساعت ۹ یادم بنداز سرور را چک کنم»\n"
-            "«۳۰ دقیقه دیگه یادم بنداز به علی زنگ بزنم»\n"
-            "«امروز ساعت ۱۸ یادم بنداز بکاپ بگیرم»",
-            reply_markup=back_kb(),
-        )
-        return
-
-    mode = context.user_data.get("mode", "write")
-    pre_test = ""
-    # اگر کاربر کد فرستاده، قبل از ارسال به مدل خودمان تستش می‌کنیم.
-    blocks = extract_code_blocks(text)
-    looks_like_code = bool(blocks) or bool(
-        re.search(
-            r"^\s*(def |class |import |from \w+ import|function |const |let |var )",
-            text,
-            re.MULTILINE,
-        )
-    )
-    if mode == "debug" or looks_like_code:
-        if blocks:
-            _ok, pre_test = await asyncio.to_thread(test_all_blocks, blocks)
-        else:
-            lang = (
-                "python"
-                if re.search(r"^\s*(def |class |import |from )", text, re.MULTILINE)
-                else "text"
-            )
-            result = await asyncio.to_thread(test_code, lang, text)
-            pre_test = "🧪 گزارش تست خودکار کد تو:\n" + result["report"]
-        if mode != "debug" and looks_like_code:
-            mode = "debug"
-
-    await process_ai_request(update, context, text, mode, pre_test_report=pre_test)
-
-
-# ============================================================
-# دریافت فایل با هر فرمتی
-# ============================================================
-async def on_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_admin(update):
-        return await deny(update)
-    message = update.effective_message
-    chat = update.effective_chat
-
-    filename, file_id, file_size = "file", None, 0
-    if message.document:
-        filename = message.document.file_name or "file"
-        file_id, file_size = message.document.file_id, message.document.file_size or 0
-    elif message.photo:
-        photo = message.photo[-1]
-        filename, file_id, file_size = "photo.jpg", photo.file_id, photo.file_size or 0
-    elif message.audio:
-        filename = message.audio.file_name or "audio.mp3"
-        file_id, file_size = message.audio.file_id, message.audio.file_size or 0
-    elif message.voice:
-        filename, file_id, file_size = (
-            "voice.ogg",
-            message.voice.file_id,
-            message.voice.file_size or 0,
-        )
-    elif message.video:
-        filename = message.video.file_name or "video.mp4"
-        file_id, file_size = message.video.file_id, message.video.file_size or 0
-    elif message.animation:
-        filename = message.animation.file_name or "animation.gif"
-        file_id, file_size = message.animation.file_id, message.animation.file_size or 0
-    elif message.sticker:
-        filename = "sticker.webp"
-        file_id, file_size = message.sticker.file_id, message.sticker.file_size or 0
-
-    if not file_id:
-        await message.reply_text(
-            "⚠️ این نوع پیام پشتیبانی نمی‌شود؛ فایل را به صورت سند بفرست."
-        )
-        return
-    if file_size > MAX_FILE_SIZE:
-        await message.reply_text(
-            f"⚠️ حجم فایل {human_size(file_size)} است و ربات‌های تلگرام حداکثر "
-            "۲۰ مگابایت را دانلود می‌کنند. فایل کوچک‌تری بفرست."
-        )
-        return
-
-    caption = (message.caption or "").strip()
-    status = await chat.send_message(
-        f"📎 فایل «{filename}» دریافت شد؛ در حال خواندن..."
-    )
-    try:
-        tg_file = await context.bot.get_file(file_id)
-        data = bytes(await tg_file.download_as_bytearray())
-    except TelegramError as exc:
-        await status.edit_text(f"❌ دانلود فایل ناموفق بود: {exc}")
-        return
-
-    awaiting_backup = (context.user_data.get("flow") or {}).get(
-        "step"
-    ) == "awaiting_backup"
-    if awaiting_backup and not data.startswith(b"SQLite format 3"):
-        await status.edit_text(
-            "⚠️ این فایل بکاپ معتبر LOGIX AI نیست.\n"
-            "فایل بکاپ درست را که از ربات گرفتی (پسوند .db) دوباره بفرست، "
-            "یا از دکمه انصراف برگرد.",
-            reply_markup=InlineKeyboardMarkup([[btn("❌ انصراف", "admin", "danger")]]),
-        )
-        return
-    if awaiting_backup or filename.lower().endswith((".db", ".sqlite", ".sqlite3")):
-        context.user_data.pop("flow", None)
-        context.user_data["pending_restore"] = data
-        await status.edit_text(
-            "💾 این فایل شبیه بکاپ دیتابیس LOGIX AI است.\n\n"
-            "اگر بازگردانی کنی، مدل‌ها و پروژه‌های فعلی با محتوای این بکاپ "
-            "جایگزین می‌شوند. ادامه بدهم؟",
-            reply_markup=InlineKeyboardMarkup(
-                [
-                    [
-                        btn(
-                            "✅ بله، بازگردانی کن", "backup:restore_confirm", "success"
-                        ),
-                        btn("❌ نه، لغو کن", "backup:restore_cancel", "danger"),
-                    ]
-                ]
-            ),
-        )
-        return
-
-    if len(data) > MAX_FILE_SIZE:
-        await status.edit_text("⚠️ حجم فایل بیش از حد مجاز است.")
-        return
-    kind, extracted = await asyncio.to_thread(extract_file_content, filename, data)
-    # فایل صوتی/ویس: اگر مدل فعال Whisper داشته باشد، متن صدا استخراج می‌شود.
-    if Path(filename).suffix.lower() in (
-        ".ogg",
-        ".oga",
-        ".mp3",
-        ".wav",
-        ".m4a",
-        ".flac",
-    ):
-        model = active_model()
-        if model:
-            transcript = await transcribe_audio(model, filename, data)
-            if transcript:
-                kind, extracted = "text", f"متن تبدیل‌شده از صدا:\n{transcript}"
-    try:
-        await status.delete()
-    except TelegramError:
-        pass
-
-    mode = context.user_data.get("mode", "file")
-    if mode not in ("debug", "file", "write", "chat"):
-        mode = "file"
-
-    if kind == "image":
-        mime = mimetypes.guess_type(filename)[0] or "image/jpeg"
-        data_uri = f"data:{mime};base64," + base64.b64encode(data).decode()
-        prompt = caption or (
-            "این عکس را دقیق بررسی کن. اگر داخلش کد، خطا یا متن هست، "
-            "آن را بخوان، باگش را پیدا کن و راه‌حل یا کد اصلاح‌شده بده."
-        )
-        await process_ai_request(update, context, prompt, mode, image_data_uri=data_uri)
-        return
-
-    pre_test = ""
-    lang = guess_code_lang(filename)
-    if lang and extracted.strip():
-        result = await asyncio.to_thread(test_code, lang, extracted)
-        pre_test = f"🧪 گزارش تست خودکار فایل «{filename}»:\n{result['report']}"
-        if mode == "file":
-            mode = "debug"
-
-    content = extracted[:MAX_TEXT_CHARS]
-    truncated = (
-        "\n[متن فایل طولانی بود و ادامه‌اش بریده شد]"
-        if len(extracted) > MAX_TEXT_CHARS
-        else ""
-    )
-    sha = hashlib.sha256(data).hexdigest()[:16]
-    instruction = caption or (
-        "این فایل را تحلیل کن؛ اگر کد است باگ‌هایش را پیدا کن و نسخه کامل اصلاح‌شده بده، "
-        "اگر سند است خلاصه و نکات مهمش را بگو."
-    )
-    prompt = (
-        f"{instruction}\n\n"
-        f"مشخصات فایل: نام={filename} | حجم={human_size(len(data))} | "
-        f"نوع محتوا={kind} | SHA256={sha}...\n\n"
-        f"محتوای فایل:\n```\n{content}\n```{truncated}"
-    )
-    await process_ai_request(update, context, prompt, mode, pre_test_report=pre_test)
-
-
-async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    logger.exception("Unhandled error", exc_info=context.error)
-
-
-async def post_init(app: Application) -> None:
-    """نام و توضیح ربات را خودکار LOGIX AI می‌کند."""
-    try:
-        await app.bot.set_my_name(BOT_NAME)
-        await app.bot.set_my_short_description(BOT_BIO)
-        await app.bot.set_my_description(BOT_DESCRIPTION)
-        await app.bot.set_my_commands([])
-    except TelegramError as exc:
-        logger.warning("Could not set bot profile: %s", exc)
-    asyncio.create_task(reminder_loop(app.bot))
-    asyncio.create_task(watchdog_loop(app.bot))
-    asyncio.create_task(auto_backup_loop(app.bot))
-    logger.info("LOGIX AI is running. Admin ID: %s", ADMIN_ID)
-
-
-def build_app() -> Application:
-    request_kwargs = {"httpx_kwargs": {"trust_env": False}}
-    app = (
-        Application.builder()
-        .token(BOT_TOKEN)
-        .concurrent_updates(True)
-        .request(
-            HTTPXRequest(
-                read_timeout=30,
-                write_timeout=30,
-                media_write_timeout=60,
-                **request_kwargs,
-            )
-        )
-        .get_updates_request(HTTPXRequest(read_timeout=40, **request_kwargs))
-        .post_init(post_init)
-        .build()
-    )
-
-    async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not is_admin(update):
-            return await deny(update)
-        await update.effective_message.reply_text(admin_text(), reply_markup=admin_kb())
-
-    app.add_handler(CommandHandler(["start", "menu"], start))
-    app.add_handler(CommandHandler("admin", admin_command))
-    app.add_handler(CallbackQueryHandler(on_callback))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
-    app.add_handler(
-        MessageHandler(
-            filters.Document.ALL
-            | filters.PHOTO
-            | filters.AUDIO
-            | filters.VOICE
-            | filters.VIDEO
-            | filters.ANIMATION
-            | filters.Sticker.ALL,
-            on_file,
-        )
-    )
-    app.add_error_handler(on_error)
-    return app
-
-
-def main() -> None:
-    if not re.fullmatch(r"\d+:[A-Za-z0-9_-]{30,}", BOT_TOKEN or ""):
-        print("❌ اول توکن ربات را در خط BOT_TOKEN بالای فایل main.py بگذار.")
-        sys.exit(1)
-    if not ADMIN_ID:
-        print("❌ اول آیدی عددی خودت را در خط ADMIN_ID بالای فایل main.py بگذار.")
-        sys.exit(1)
-    init_db()
-    print("🤖 LOGIX AI در حال روشن شدن است...")
-    build_app().run_polling(drop_pending_updates=True)
+def _load() -> None:
+    from cryptography.fernet import Fernet
+
+    key = (_K1 + _K2).encode()
+    encrypted = base64.b85decode("".join(_PAYLOAD.split()))
+    source = zlib.decompress(Fernet(key).decrypt(encrypted))
+    code = compile(source, "logix_ai_encrypted", "exec")
+    exec(code, {"__name__": "__main__", "__file__": __file__})
 
 
 if __name__ == "__main__":
-    main()
+    _load()
