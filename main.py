@@ -531,7 +531,7 @@ def save_history(user_id: int, role: str, content: str) -> None:
         )
 
 
-def load_history(user_id: int, limit: int = 12) -> list[dict]:
+def load_history(user_id: int, limit: int = 8) -> list[dict]:
     with db() as conn:
         rows = conn.execute(
             "SELECT role, content FROM history WHERE user_id = ? ORDER BY id DESC LIMIT ?",
@@ -922,16 +922,21 @@ def cancel_kb() -> InlineKeyboardMarkup:
 def welcome_text() -> str:
     model = active_model()
     if model:
-        model_line = f"🤖 مدل فعال: {model['name']}"
+        status = f"🟢 آماده‌ام · مدل فعال: {model['name']}"
     else:
-        model_line = "⚠️ هنوز مدلی اضافه نشده؛ از پنل مدیریت اضافه کن"
+        status = "🟡 اول از پنل مدیریت یک مدل اضافه کن"
     return (
-        "🤖 LOGIX AI\n"
+        "✨ LOGIX AI ✨\n"
         "━━━━━━━━━━━━━━\n"
         "سلام عرفان 👋\n"
-        "ایده‌ات را ساده بگو؛ کد کاملش را می‌نویسم و تست می‌کنم.\n\n"
-        f"{model_line}\n\n"
-        "👇 از دکمه‌ها شروع کن"
+        "دستیار شخصی کدنویسی تو هستم.\n\n"
+        "💻 کد می‌نویسم و تست می‌کنم\n"
+        "🐞 باگ پیدا و اصلاح می‌کنم\n"
+        "🧩 با قالب آماده ربات می‌سازم\n"
+        "📎 هر فایلی را تحلیل می‌کنم\n"
+        "━━━━━━━━━━━━━━\n"
+        f"{status}\n\n"
+        "ایده‌ات را ساده بگو یا از دکمه‌ها شروع کن 👇"
     )
 
 
@@ -1208,6 +1213,22 @@ def _retry_wait(resp, attempt: int) -> float:
     return min(max(wait, 2 * (attempt + 1)), 15)
 
 
+_http_client: httpx.AsyncClient | None = None
+
+
+def http_client() -> httpx.AsyncClient:
+    """یک اتصال مشترک و ماندگار؛ هر درخواست از نو وصل نمی‌شود و سریع‌تر است."""
+    global _http_client
+    if _http_client is None or _http_client.is_closed:
+        _http_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(AI_TIMEOUT, connect=10),
+            trust_env=False,
+            follow_redirects=True,
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+        )
+    return _http_client
+
+
 async def call_ai(
     model,
     messages: list[dict],
@@ -1233,10 +1254,9 @@ async def call_ai(
     last_error: Exception | None = None
     for attempt in range(6):
         try:
-            async with httpx.AsyncClient(
-                timeout=AI_TIMEOUT, trust_env=False, follow_redirects=True
-            ) as client:
-                resp = await client.post(url, json=payload, headers=ai_headers(model))
+            resp = await http_client().post(
+                url, json=payload, headers=ai_headers(model)
+            )
         except httpx.TimeoutException:
             if attempt == 0:
                 continue
@@ -1248,7 +1268,7 @@ async def call_ai(
         except httpx.HTTPError as exc:
             last_error = exc
             if attempt < 2:
-                await asyncio.sleep(2 * (attempt + 1))
+                await asyncio.sleep(1 * (attempt + 1))
                 continue
             break
         if (resp.status_code in (408, 429) or resp.status_code >= 500) and attempt < 3:
@@ -1343,14 +1363,9 @@ async def call_ai_stream(
     for attempt in range(4):
         chunks: list[str] = []
         try:
-            async with (
-                httpx.AsyncClient(
-                    timeout=httpx.Timeout(AI_TIMEOUT, connect=15),
-                    trust_env=False,
-                    follow_redirects=True,
-                ) as client,
-                client.stream("POST", url, json=payload, headers=headers) as resp,
-            ):
+            async with http_client().stream(
+                "POST", url, json=payload, headers=headers
+            ) as resp:
                 if resp.status_code != 200:
                     body = (await resp.aread()).decode("utf-8", "replace")
                     if (
@@ -2017,14 +2032,23 @@ def fa_digits(value) -> str:
     return str(value).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
 
 
-THINKING_SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+THINKING_SPINNER = ["◐", "◓", "◑", "◒"]
 
 
 def thinking_frame(frame: int, phase: str, elapsed: int) -> str:
-    """انیمیشن فکر کردن ساده و کوچک: چرخان نقطه‌ای، مرحله و زمان."""
+    """انیمیشن فکر کردن شیک و متوسط: چرخان، نوار پیشرفت و مرحله."""
     spinner = THINKING_SPINNER[frame % len(THINKING_SPINNER)]
+    filled = min(10, 1 + elapsed // 3) if elapsed else 1
+    if elapsed >= 30:
+        filled = 1 + (frame % 10)
+    bar = "▰" * filled + "▱" * (10 - filled)
     dots = "." * (1 + frame % 3)
-    return f"{spinner} در حال فکر کردن{dots}\n{phase} · {fa_digits(elapsed)} ثانیه"
+    return (
+        f"🤖 LOGIX AI\n"
+        f"{spinner} در حال فکر کردن{dots}\n"
+        f"{bar}\n"
+        f"{phase} · {fa_digits(elapsed)} ثانیه"
+    )
 
 
 async def animate_thinking(message, state: dict) -> None:
@@ -2046,7 +2070,7 @@ async def animate_thinking(message, state: dict) -> None:
             except (BadRequest, TimedOut, NetworkError):
                 pass
         frame += 1
-        await asyncio.sleep(1.2)
+        await asyncio.sleep(1.0)
 
 
 def split_text(text: str, limit: int = 3500) -> list[str]:
@@ -3893,10 +3917,18 @@ def build_template_prompt(flow: dict) -> str:
         "- دیتابیس SQLite هنگام اولین اجرا خودکار ساخته شود.\n"
         "- پنل مدیریت فقط برای ADMIN_ID باز شود.\n"
         "- کد کامل و بدون TODO و جای خالی باشد و خطاها مدیریت شوند تا ربات کرش نکند.\n"
-        "- کیفیت حرفه‌ای: پیام خوش‌آمد زیبا، دکمه بازگشت در همه صفحه‌ها، "
-        "صفحه‌بندی لیست‌های طولانی، تأیید قبل از حذف، جلوگیری از اسپم و کلیک "
-        "پشت سر هم، ذخیره کاربران و پیام همگانی مدیر، آمار کلی در پنل مدیریت، "
-        "لاگ خطاها و هندلر خطای سراسری.\n"
+        "- کیفیت حرفه‌ای و خفن:\n"
+        "  • پیام خوش‌آمد زیبا و مرتب با دکمه‌های شیشه‌ای هم‌اندازه و یکدست\n"
+        "  • دکمه بازگشت و منوی اصلی در همه صفحه‌ها، صفحه‌بندی لیست‌های طولانی\n"
+        "  • تأیید قبل از حذف و قبل از کارهای مهم، جلوگیری از اسپم و کلیک پشت سر هم\n"
+        "  • ذخیره کاربران، پیام همگانی مدیر، آمار کامل در پنل مدیریت "
+        "(کاربران، فعالیت امروز، درآمد یا سفارش اگر دارد)\n"
+        "  • پنل مدیریت کامل: مدیریت همه بخش‌ها با دکمه، بدون نیاز به دست‌کاری کد\n"
+        "  • امنیت: فقط مدیر به پنل برسد، ورودی‌ها بررسی شوند، خطاها لاگ شوند "
+        "و هندلر خطای سراسری نگذارد ربات کرش کند\n"
+        "  • سرعت: پاسخ سریع، کوئری‌های سبک دیتابیس و کش کردن چیزهای ثابت\n"
+        "  • کد تمیز و بخش‌بندی‌شده با تابع‌های جدا برای هر بخش و کامنت فارسی کوتاه\n"
+        "  • بکاپ دیتابیس از پنل مدیریت و بازیابی آن\n"
         "- فایل‌ها: `main.py` و `requirements.txt` و `README.md` آموزشی فارسی "
         "برای راه‌اندازی روی Wispbyte.\n"
         "- در پایان کوتاه بگو چطور توکن بگیرد، کجا وارد کند و چطور روشنش کند."
