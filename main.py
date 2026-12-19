@@ -245,6 +245,8 @@ def init_db() -> None:
                 base_url TEXT NOT NULL,
                 api_key TEXT NOT NULL,
                 model_id TEXT NOT NULL,
+                temperature REAL NOT NULL DEFAULT 0.3,
+                max_tokens INTEGER NOT NULL DEFAULT 8192,
                 is_active INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             );
@@ -293,6 +295,15 @@ def init_db() -> None:
         if "version" not in columns:
             conn.execute(
                 "ALTER TABLE projects ADD COLUMN version INTEGER NOT NULL DEFAULT 1"
+            )
+        model_columns = {row[1] for row in conn.execute("PRAGMA table_info(models)")}
+        if "temperature" not in model_columns:
+            conn.execute(
+                "ALTER TABLE models ADD COLUMN temperature REAL NOT NULL DEFAULT 0.3"
+            )
+        if "max_tokens" not in model_columns:
+            conn.execute(
+                "ALTER TABLE models ADD COLUMN max_tokens INTEGER NOT NULL DEFAULT 8192"
             )
         # کلیدهای API قدیمی که متن ساده بودند رمزنگاری می‌شوند
         for row in conn.execute(
@@ -363,6 +374,58 @@ def add_model(
             ),
         )
         return int(cur.lastrowid)
+
+
+EDITABLE_MODEL_FIELDS = {
+    "name",
+    "provider",
+    "base_url",
+    "api_key",
+    "model_id",
+    "temperature",
+    "max_tokens",
+}
+
+
+def update_model_field(model_id: int, field: str, value) -> None:
+    """یک مشخصه مدل را ویرایش می‌کند؛ کلید API رمزنگاری‌شده ذخیره می‌شود."""
+    if field not in EDITABLE_MODEL_FIELDS:
+        raise ValueError(f"فیلد نامعتبر: {field}")
+    stored = encrypt_secret(value) if field == "api_key" else value
+    with db() as conn:
+        conn.execute(f"UPDATE models SET {field} = ? WHERE id = ?", (stored, model_id))
+
+
+def parse_number_text(text: str) -> str:
+    """عدد فارسی/عربی و جداکننده‌ها را به قالب انگلیسی تبدیل می‌کند."""
+    table = str.maketrans(
+        "۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩",
+        "01234567890123456789",
+        "،٬",
+    )
+    return (
+        text.strip()
+        .translate(table)
+        .replace("٫", ".")
+        .replace(",", "")
+        .replace(" ", "")
+    )
+
+
+def model_temperature(model) -> float:
+    try:
+        return min(max(float(model.get("temperature", 0.3)), 0.0), 2.0)
+    except (TypeError, ValueError):
+        return 0.3
+
+
+def model_max_tokens(model, override: int | None = None) -> int:
+    if override:
+        return int(override)
+    try:
+        return min(max(int(model.get("max_tokens") or 8192), 256), 65536)
+    except (TypeError, ValueError):
+        return 8192
 
 
 def activate_model(model_id: int) -> None:
@@ -930,7 +993,10 @@ def friendly_http_error(status: int, body: str) -> str:
 
 
 async def call_ai(
-    model, messages: list[dict], max_tokens: int = 8192, usage_out: dict | None = None
+    model,
+    messages: list[dict],
+    max_tokens: int | None = None,
+    usage_out: dict | None = None,
 ) -> str:
     base_url = normalize_base_url(model["base_url"])
     if error := validate_base_url(base_url):
@@ -939,8 +1005,8 @@ async def call_ai(
     payload = {
         "model": model["model_id"],
         "messages": messages,
-        "temperature": 0.3,
-        "max_tokens": max_tokens,
+        "temperature": model_temperature(model),
+        "max_tokens": model_max_tokens(model, max_tokens),
     }
     last_error: Exception | None = None
     for attempt in range(3):
@@ -1030,7 +1096,7 @@ async def call_ai_stream(
     messages: list[dict],
     on_delta=None,
     usage_out: dict | None = None,
-    max_tokens: int = 8192,
+    max_tokens: int | None = None,
 ) -> str:
     """پاسخ زنده (استریم): متن همان‌طور که مدل می‌نویسد تحویل داده می‌شود."""
     base_url = normalize_base_url(model["base_url"])
@@ -1040,8 +1106,8 @@ async def call_ai_stream(
     payload = {
         "model": model["model_id"],
         "messages": messages,
-        "temperature": 0.3,
-        "max_tokens": max_tokens,
+        "temperature": model_temperature(model),
+        "max_tokens": model_max_tokens(model, max_tokens),
         "stream": True,
         "stream_options": {"include_usage": True},
     }
@@ -2360,6 +2426,8 @@ def model_detail_text(model) -> str:
         f"🧩 نام مدل: {model['model_id']}\n"
         f"🌐 آدرس API:\n{model['base_url']}\n"
         f"🔑 کلید API: {mask_key(model['api_key'])}\n"
+        f"🌡️ دمای پاسخ: {model_temperature(model):g} | "
+        f"🔢 حداکثر توکن پاسخ: {model_max_tokens(model)}\n"
         f"📅 تاریخ افزودن: {model['created_at']}\n"
         + usage_line
         + f"وضعیت: {'✅ مدل فعال' if model['is_active'] else '▫️ غیرفعال'}"
@@ -2370,9 +2438,10 @@ def model_detail_kb(model_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [
+                btn("✏️ ویرایش مدل", f"model:edit:{model_id}", "success"),
                 btn("🧪 تست این مدل", f"model:test:{model_id}", "primary"),
-                btn("✅ فعال‌کردن", f"model:activate:{model_id}", "success"),
             ],
+            [btn("✅ فعال‌کردن این مدل", f"model:activate:{model_id}", "success")],
             [
                 btn("🗑 حذف مدل", f"model:delete:{model_id}", "danger"),
                 btn("📋 همه مدل‌ها", "models", "primary"),
@@ -2380,6 +2449,80 @@ def model_detail_kb(model_id: int) -> InlineKeyboardMarkup:
             [btn("🏠 منوی اصلی", "menu", "primary")],
         ]
     )
+
+
+EDIT_FIELD_INFO = {
+    "name": ("🏷️ اسم نمایشی مدل", "اسم جدید مدل را بنویس و بفرست.\nمثال: مدل اصلی من"),
+    "model_id": (
+        "🧩 نام دقیق مدل",
+        (
+            "نام دقیق مدل را همان‌طور که سایت داده بفرست (بدون فاصله).\n"
+            "مثال: gpt-4o-mini یا deepseek-v4.1-flash-free"
+        ),
+    ),
+    "provider": ("🏢 سرویس‌دهنده", ""),
+    "base_url": (
+        "🌐 آدرس API",
+        "آدرس جدید API را بفرست (Base URL).\nمثال: https://api.example.com/v1",
+    ),
+    "api_key": (
+        "🔑 کلید API",
+        (
+            "کلید API جدید را بفرست.\n"
+            "🔒 پیام حاوی کلید بلافاصله از چت پاک می‌شود و کلید رمزنگاری‌شده ذخیره می‌شود."
+        ),
+    ),
+    "temperature": (
+        "🌡️ دمای پاسخ",
+        (
+            "دمای پاسخ را با عددی بین ۰ تا ۲ بفرست.\n"
+            "۰ یعنی دقیق و ثابت، ۰٫۳ یعنی متعادل (پیشنهادی برای کد)، "
+            "۱ به بالا یعنی خلاقانه‌تر و نامنظم‌تر."
+        ),
+    ),
+    "max_tokens": (
+        "🔢 حداکثر توکن پاسخ",
+        (
+            "حداکثر توکن پاسخ را با عددی بین ۲۵۶ تا ۶۵۵۳۶ بفرست.\n"
+            "عدد بزرگ‌تر یعنی پاسخ‌های طولانی‌تر؛ ۸۱۹۲ برای کدنویسی مناسب است."
+        ),
+    ),
+}
+
+
+def edit_model_text(model) -> str:
+    return (
+        f"✏️ ویرایش مدل «{model['name']}»\n"
+        "━━━━━━━━━━━━━━\n"
+        f"🏷️ اسم نمایشی: {model['name']}\n"
+        f"🧩 نام دقیق مدل: {model['model_id']}\n"
+        f"🏢 سرویس‌دهنده: {model['provider']}\n"
+        f"🌐 آدرس API:\n{model['base_url']}\n"
+        f"🔑 کلید API: {mask_key(model['api_key'])}\n"
+        f"🌡️ دمای پاسخ: {model_temperature(model):g}\n"
+        f"🔢 حداکثر توکن پاسخ: {model_max_tokens(model)}\n\n"
+        "کدام بخش را می‌خواهی تغییر بدهی؟ 👇"
+    )
+
+
+def edit_model_kb(model_id: int) -> InlineKeyboardMarkup:
+    rows = []
+    fields = list(EDIT_FIELD_INFO.items())
+    for index in range(0, len(fields), 2):
+        rows.append(
+            [
+                btn(label, f"model:editfield:{model_id}:{field}", "primary")
+                for field, (label, _prompt) in fields[index : index + 2]
+            ]
+        )
+    rows.append(
+        [
+            btn("🧪 تست مدل", f"model:test:{model_id}", "success"),
+            btn("↩️ برگشت به مدل", f"model:view:{model_id}", "primary"),
+        ]
+    )
+    rows.append([btn("🏠 منوی اصلی", "menu", "primary")])
+    return InlineKeyboardMarkup(rows)
 
 
 async def start_add_model(query, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3364,7 +3507,7 @@ HELP_TEXT = (
 def _callback_id(data: str) -> int:
     """شناسه عددی انتهای کال‌بک را امن می‌خواند؛ نامعتبر یعنی صفر."""
     try:
-        return max(_callback_id(data), 0)
+        return max(int(data.rsplit(":", 1)[-1]), 0)
     except (ValueError, IndexError):
         return 0
 
@@ -3418,7 +3561,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                     if models
                     else "هنوز مدلی اضافه نشده است."
                 )
-                + "\n\nروی هر مدل بزن تا تست، فعال یا حذفش کنی 👇"
+                + "\n\nروی هر مدل بزن تا ویرایش، تست، فعال یا حذفش کنی 👇"
             )
             await query.edit_message_text(text, reply_markup=models_kb())
 
@@ -3473,6 +3616,91 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             else:
                 await query.edit_message_text(
                     "🗑 کدام مدل حذف شود؟", reply_markup=models_kb(action="delete")
+                )
+
+        elif data.startswith("model:editfield:"):
+            parts = data.split(":")
+            model_id = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+            field = parts[3] if len(parts) > 3 else ""
+            model = get_model(model_id)
+            if not model or field not in EDIT_FIELD_INFO:
+                await query.edit_message_text(
+                    "⚠️ این مدل پیدا نشد.", reply_markup=models_kb()
+                )
+            elif field == "provider":
+                rows, row = [], []
+                for key, (name, _url) in PROVIDERS.items():
+                    row.append(
+                        btn(
+                            name,
+                            f"model:setprovider:{model_id}:{key}",
+                            "success" if key == "custom" else "primary",
+                        )
+                    )
+                    if len(row) == 2:
+                        rows.append(row)
+                        row = []
+                if row:
+                    rows.append(row)
+                rows.append(
+                    [btn("↩️ برگشت به ویرایش", f"model:edit:{model_id}", "danger")]
+                )
+                await query.edit_message_text(
+                    "🏢 سرویس‌دهنده جدید مدل را انتخاب کن:\n\n"
+                    "با انتخاب هر سایت، آدرس API مدل هم خودکار آدرس همان سایت می‌شود؛ "
+                    "«سایت دیگر» آدرس فعلی را نگه می‌دارد تا خودت عوضش کنی.",
+                    reply_markup=InlineKeyboardMarkup(rows),
+                )
+            else:
+                label, prompt = EDIT_FIELD_INFO[field]
+                current = (
+                    mask_key(model["api_key"])
+                    if field == "api_key"
+                    else str(model.get(field, ""))
+                )
+                context.user_data["flow"] = {
+                    "step": "edit_field",
+                    "model_id": model_id,
+                    "field": field,
+                }
+                await query.edit_message_text(
+                    f"{label}\n━━━━━━━━━━━━━━\nمقدار فعلی: {current}\n\n{prompt}",
+                    reply_markup=InlineKeyboardMarkup(
+                        [[btn("❌ انصراف", f"model:edit:{model_id}", "danger")]]
+                    ),
+                )
+
+        elif data.startswith("model:setprovider:"):
+            parts = data.split(":")
+            model_id = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+            key = parts[3] if len(parts) > 3 else "custom"
+            model = get_model(model_id)
+            if not model:
+                await query.edit_message_text(
+                    "⚠️ این مدل پیدا نشد.", reply_markup=models_kb()
+                )
+            else:
+                name, url = PROVIDERS.get(key, PROVIDERS["custom"])
+                update_model_field(model_id, "provider", name)
+                if url:
+                    update_model_field(model_id, "base_url", url)
+                model = get_model(model_id)
+                await query.edit_message_text(
+                    f"✅ سرویس‌دهنده مدل به «{name}» تغییر کرد.\n\n"
+                    + edit_model_text(model),
+                    reply_markup=edit_model_kb(model_id),
+                )
+
+        elif data.startswith("model:edit:"):
+            context.user_data.pop("flow", None)
+            model = get_model(_callback_id(data))
+            if model:
+                await query.edit_message_text(
+                    edit_model_text(model), reply_markup=edit_model_kb(model["id"])
+                )
+            else:
+                await query.edit_message_text(
+                    "⚠️ این مدل پیدا نشد.", reply_markup=models_kb()
                 )
 
         elif data.startswith("model:view:"):
@@ -3874,6 +4102,70 @@ async def handle_flow_text(
     step = flow.get("step")
     chat = update.effective_chat
     cancel_row = InlineKeyboardMarkup([[btn("❌ انصراف", "admin", "danger")]])
+
+    if step == "edit_field":
+        model_id = int(flow.get("model_id") or 0)
+        field = str(flow.get("field") or "")
+        model = get_model(model_id)
+        back_row = InlineKeyboardMarkup(
+            [[btn("❌ انصراف", f"model:edit:{model_id}", "danger")]]
+        )
+        if not model or field not in EDIT_FIELD_INFO:
+            context.user_data.pop("flow", None)
+            await chat.send_message("⚠️ این مدل پیدا نشد.", reply_markup=models_kb())
+            return True
+        value = None
+        error = ""
+        if field == "name":
+            value = text.strip()[:60]
+            if not value:
+                error = "اسم مدل نمی‌تواند خالی باشد؛ دوباره بفرست:"
+        elif field == "model_id":
+            value = text.strip()
+            if not value or len(value) > 200 or any(c.isspace() for c in value):
+                error = "نام مدل معتبر نیست؛ آن را دقیق و بدون فاصله بفرست:"
+        elif field == "base_url":
+            value = normalize_base_url(text)
+            if "." not in value or (url_error := validate_base_url(value)):
+                error = (
+                    f"{url_error or 'آدرس API معتبر نیست.'}\n"
+                    "مثال: https://api.example.com/v1\nدوباره بفرست:"
+                )
+        elif field == "api_key":
+            value = text.strip()
+            try:
+                await update.effective_message.delete()
+            except TelegramError:
+                pass
+            if len(value) < 8 or len(value) > 500 or any(c.isspace() for c in value):
+                error = "کلید API معتبر به نظر نمی‌رسد؛ آن را دقیق و بدون فاصله بفرست:"
+        elif field == "temperature":
+            try:
+                value = float(parse_number_text(text))
+                if not 0 <= value <= 2:
+                    raise ValueError
+            except ValueError:
+                error = "دما باید عددی بین ۰ تا ۲ باشد؛ مثال: ۰٫۳\nدوباره بفرست:"
+        elif field == "max_tokens":
+            try:
+                value = int(float(parse_number_text(text)))
+                if not 256 <= value <= 65536:
+                    raise ValueError
+            except ValueError:
+                error = "حداکثر توکن باید عددی بین ۲۵۶ تا ۶۵۵۳۶ باشد؛ دوباره بفرست:"
+        if error:
+            await chat.send_message(f"⚠️ {error}", reply_markup=back_row)
+            return True
+        update_model_field(model_id, field, value)
+        context.user_data.pop("flow", None)
+        model = get_model(model_id)
+        label = EDIT_FIELD_INFO[field][0]
+        await chat.send_message(
+            f"✅ {label} مدل «{model['name']}» تغییر کرد.\n"
+            "برای اطمینان، دکمه «تست این مدل» را بزن.\n\n" + model_detail_text(model),
+            reply_markup=model_detail_kb(model_id),
+        )
+        return True
 
     if step == "name":
         flow["name"] = text[:60]
