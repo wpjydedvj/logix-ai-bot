@@ -923,6 +923,9 @@ def features_text() -> str:
         "🌐 جستجوی وب با منبع\n"
         "🎨 ساخت عکس\n"
         "⏰ یادآوری‌ها\n"
+        "🎙️ پاسخ صوتی فارسی\n"
+        "📄 خروجی PDF آخرین پاسخ\n"
+        "🔀 مقایسه دو مدل\n"
         "🧹 پاک‌کردن حافظه گفتگو\n\n"
         "👇 یکی را انتخاب کن"
     )
@@ -938,8 +941,18 @@ def features_kb() -> InlineKeyboardMarkup:
             ],
             [
                 btn("⏰ یادآوری‌ها", "reminders", "primary"),
-                btn("🧹 پاک‌کردن حافظه", "clear", "danger"),
+                btn(
+                    "🎙️ پاسخ صوتی: "
+                    + ("روشن ✅" if get_setting("voice_reply") == "on" else "خاموش"),
+                    "voice:toggle",
+                    "success",
+                ),
             ],
+            [
+                btn("📄 خروجی PDF", "pdf:last", "primary"),
+                btn("🔀 مقایسه مدل‌ها", "compare", "success"),
+            ],
+            [btn("🧹 پاک‌کردن حافظه", "clear", "danger")],
             [btn("🏠 منوی اصلی", "menu", "primary")],
         ]
     )
@@ -2407,6 +2420,13 @@ async def deliver_answer(
     if test_report:
         for chunk in split_text(test_report):
             await chat.send_message(chunk)
+
+    if get_setting("voice_reply") == "on" and explanation:
+        try:
+            voice = await text_to_voice(explanation)
+            await chat.send_voice(io.BytesIO(voice))
+        except Exception:
+            logger.exception("Voice reply failed")
 
     if not chunks and not files and not test_report:
         await chat.send_message(answer[:3500])
@@ -4421,6 +4441,105 @@ async def generate_image(prompt: str) -> bytes:
     raise AIError("سایت عکسی برنگرداند.", status=502)
 
 
+async def text_to_voice(text: str) -> bytes:
+    """متن فارسی را با صدای طبیعی به ویس تبدیل می‌کند."""
+    import edge_tts
+
+    clean = CODE_BLOCK_RE.sub("", format_answer(text))
+    clean = re.sub(r"[\U0001F000-\U0001FAFF☀-➿━▰▱◐◓◑◒]", "", clean)
+    clean = re.sub(r"https?://\S+", "", clean).strip()[:900]
+    if not clean:
+        raise AIError("متنی برای خواندن نیست.", status=400)
+    communicate = edge_tts.Communicate(clean, "fa-IR-DilaraNeural")
+    audio = bytearray()
+    async for chunk in communicate.stream():
+        if chunk["type"] == "audio":
+            audio.extend(chunk["data"])
+    if not audio:
+        raise AIError("ساخت صدا ناموفق بود.", status=502)
+    return bytes(audio)
+
+
+FONT_URL = (
+    "https://github.com/rastikerdar/vazirmatn/raw/master/"
+    "fonts/ttf/Vazirmatn-Regular.ttf"
+)
+
+
+async def _ensure_pdf_font() -> Path:
+    font_path = Path(DB_PATH).resolve().parent / "Vazirmatn-Regular.ttf"
+    if not font_path.exists() or font_path.stat().st_size < 10_000:
+        async with httpx.AsyncClient(
+            timeout=60, trust_env=False, follow_redirects=True
+        ) as client:
+            resp = await client.get(FONT_URL)
+            resp.raise_for_status()
+            font_path.write_bytes(resp.content)
+    return font_path
+
+
+async def make_pdf(title: str, text: str) -> bytes:
+    """از متن فارسی یک PDF زیبا و راست‌چین می‌سازد."""
+    import arabic_reshaper
+    from bidi.algorithm import get_display
+    from fpdf import FPDF
+
+    font_path = await _ensure_pdf_font()
+
+    def shape(line: str) -> str:
+        line = re.sub(r"[\U0001F000-\U0001FAFF☀-➿━▰▱◐◓◑◒]", "", line)
+        line = line.replace("1️⃣", "۱.").replace("2️⃣", "۲.").replace("3️⃣", "۳.")
+        return get_display(arabic_reshaper.reshape(line.strip()))
+
+    pdf = FPDF()
+    pdf.set_auto_page_break(auto=True, margin=15)
+    pdf.add_font("vazir", "", str(font_path))
+    pdf.add_page()
+    pdf.set_font("vazir", size=16)
+    pdf.multi_cell(pdf.epw, 10, shape(title), align="R")
+    pdf.ln(4)
+    pdf.set_font("vazir", size=12)
+    for line in format_answer(text).split("\n"):
+        if line.strip():
+            pdf.set_x(pdf.l_margin)
+            pdf.multi_cell(pdf.epw, 8, shape(line), align="R")
+        else:
+            pdf.ln(4)
+    return bytes(pdf.output())
+
+
+async def compare_models(prompt: str) -> str:
+    """یک سؤال را هم‌زمان از دو مدل اول می‌پرسد و جواب‌ها را کنار هم می‌گذارد."""
+    models = model_order()[:2]
+    if len(models) < 2:
+        raise AIError(
+            "برای مقایسه دست‌کم دو مدل لازم است؛ از پنل مدیریت مدل دیگری اضافه کن.",
+            status=400,
+        )
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": prompt},
+    ]
+
+    async def ask(model) -> tuple[dict, str, float]:
+        started = time.time()
+        try:
+            answer = await call_ai(model, messages)
+        except Exception as exc:  # noqa: BLE001
+            answer = f"❌ خطا: {exc}"
+        return model, answer, time.time() - started
+
+    results = await asyncio.gather(*(ask(model) for model in models))
+    sections = [f"🔀 مقایسه مدل‌ها\n━━━━━━━━━━━━━━\n❓ {prompt}"]
+    for i, (model, answer, elapsed) in enumerate(results, 1):
+        sections.append(
+            f"{i}️⃣ 🤖 {model['name']} ({model['model_id']})"
+            f" · ⏱ {fa_digits(f'{elapsed:.1f}')} ثانیه\n"
+            f"{format_answer(answer)}"
+        )
+    return "\n\n━━━━━━━━━━━━━━\n\n".join(sections)
+
+
 async def reminder_loop(bot) -> None:
     """هر ۳۰ ثانیه یادآوری‌های رسیده را می‌فرستد."""
     while True:
@@ -4978,6 +5097,68 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                     ),
                 )
 
+        elif data == "voice:toggle":
+            new_value = "off" if get_setting("voice_reply") == "on" else "on"
+            set_setting("voice_reply", new_value)
+            await query.edit_message_text(
+                "🎙️ پاسخ صوتی "
+                + (
+                    "روشن شد؛ از این به بعد کنار هر پاسخ، ویس فارسی آن را هم می‌فرستم."
+                    if new_value == "on"
+                    else "خاموش شد."
+                )
+                + "\n\n"
+                + features_text(),
+                reply_markup=features_kb(),
+            )
+
+        elif data == "pdf:last":
+            answer = context.user_data.get("last_answer") or ""
+            if not answer:
+                await query.edit_message_text(
+                    "📄 هنوز پاسخی نداده‌ام که PDF کنم؛ اول یک سؤال بپرس.",
+                    reply_markup=features_kb(),
+                )
+            else:
+                await query.edit_message_text("📄 در حال ساخت PDF...")
+                try:
+                    pdf = await make_pdf(
+                        context.user_data.get("last_title") or "LOGIX AI", answer
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    await query.edit_message_text(
+                        f"❌ ساخت PDF ناموفق بود: {exc}",
+                        reply_markup=features_kb(),
+                    )
+                else:
+                    await query.message.chat.send_document(
+                        document=io.BytesIO(pdf),
+                        filename="logix-answer.pdf",
+                        caption="📄 خروجی PDF آخرین پاسخ",
+                    )
+                    await query.edit_message_text(
+                        features_text(), reply_markup=features_kb()
+                    )
+
+        elif data == "compare":
+            if len(list_models()) < 2:
+                await query.edit_message_text(
+                    "🔀 برای مقایسه دست‌کم دو مدل لازم است؛ "
+                    "از پنل مدیریت مدل دیگری اضافه کن.",
+                    reply_markup=features_kb(),
+                )
+            else:
+                context.user_data["flow"] = {"step": "compare_prompt"}
+                names = " و ".join(m["name"] for m in model_order()[:2])
+                await query.edit_message_text(
+                    "🔀 مقایسه مدل‌ها\n━━━━━━━━━━━━━━\n"
+                    f"سؤالت را بفرست؛ هم‌زمان از «{names}» می‌پرسم و "
+                    "جواب‌ها را کنار هم نشان می‌دهم.",
+                    reply_markup=InlineKeyboardMarkup(
+                        [[btn("❌ انصراف", "features", "danger")]]
+                    ),
+                )
+
         elif data == "memories":
             context.user_data.pop("flow", None)
             await query.edit_message_text(memories_text(), reply_markup=memories_kb())
@@ -5210,6 +5391,23 @@ async def handle_flow_text(
     step = flow.get("step")
     chat = update.effective_chat
     cancel_row = InlineKeyboardMarkup([[btn("❌ انصراف", "admin", "danger")]])
+
+    if step == "compare_prompt":
+        context.user_data.pop("flow", None)
+        status = await chat.send_message("🔀 در حال پرسیدن از هر دو مدل...")
+        try:
+            result = await compare_models(text)
+        except Exception as exc:  # noqa: BLE001
+            await status.edit_text(
+                f"❌ مقایسه ناموفق بود: {exc}", reply_markup=back_kb()
+            )
+            return True
+        await status.delete()
+        for chunk in split_text(result):
+            await chat.send_message(chunk)
+        context.user_data["last_answer"] = result
+        context.user_data["last_title"] = "مقایسه مدل‌ها"
+        return True
 
     if step == "web_search":
         context.user_data.pop("flow", None)
