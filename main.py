@@ -906,19 +906,41 @@ def main_menu_kb() -> InlineKeyboardMarkup:
                 btn("📁 پروژه‌های من", "projects", "success"),
                 btn("👑 پنل مدیریت", "admin", "primary"),
             ],
+            [btn("✨ قابلیت‌ها", "features", "success")],
+            [
+                btn("🧠 حافظه من", "memories", "primary"),
+                btn("ℹ️ راهنما", "help", "success"),
+            ],
+        ]
+    )
+
+
+def features_text() -> str:
+    return (
+        "✨ قابلیت‌های LOGIX AI\n"
+        "━━━━━━━━━━━━━━\n"
+        "🧩 قالب‌های آماده ربات\n"
+        "🌐 جستجوی وب با منبع\n"
+        "🎨 ساخت عکس\n"
+        "⏰ یادآوری‌ها\n"
+        "🧹 پاک‌کردن حافظه گفتگو\n\n"
+        "👇 یکی را انتخاب کن"
+    )
+
+
+def features_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
             [btn("🧩 قالب‌های آماده ربات", "templates", "success")],
             [
                 btn("🌐 جستجوی وب", "websearch", "primary"),
                 btn("🎨 ساخت عکس", "imagegen", "success"),
             ],
             [
-                btn("🧠 حافظه من", "memories", "primary"),
-                btn("⏰ یادآوری‌ها", "reminders", "success"),
-            ],
-            [
+                btn("⏰ یادآوری‌ها", "reminders", "primary"),
                 btn("🧹 پاک‌کردن حافظه", "clear", "danger"),
-                btn("ℹ️ راهنما", "help", "primary"),
             ],
+            [btn("🏠 منوی اصلی", "menu", "primary")],
         ]
     )
 
@@ -4472,6 +4494,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     try:
         if data == "menu":
             await show_menu(update, context)
+
+        elif data == "features":
+            context.user_data.pop("flow", None)
+            await query.edit_message_text(features_text(), reply_markup=features_kb())
 
         elif data.startswith("mode:"):
             mode = data.split(":", 1)[1]
