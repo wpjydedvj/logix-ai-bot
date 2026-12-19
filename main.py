@@ -76,7 +76,8 @@ SYSTEM_PROMPT = """تو LOGIX AI هستی؛ یک مهندس نرم‌افزار 
 - همیشه به زبان فارسی روان و ساده پاسخ بده، مگر کاربر زبان دیگری بخواهد.
 - وقتی کد می‌خواهی بنویسی، کد کامل و آماده اجرا بده؛ تکه‌کد ناقص و جای خالی (TODO) نگذار.
 - کد را همیشه داخل بلوک کد مارک‌داون با نام زبان بگذار، مثال: ```python
-- اگر چند فایل لازم است، برای هر فایل یک بلوک کد جدا بده و قبل از هر بلوک نام فایل را بنویس.
+- اگر چند فایل لازم است، برای هر فایل یک بلوک کد جدا بده و دقیقاً قبل از هر بلوک، نام فایل را به صورت `main.py` بنویس (با مسیر پوشه اگر لازم است).
+- برای پروژه‌های کامل و ربات‌ها ساختار واقعی بده: فایل اصلی، requirements.txt با همه کتابخانه‌های لازم و README.md کوتاه برای اجرا؛ پروژه باید آماده آپلود در هاست باشد.
 - قبل از ارسال، ذهنی کد را بررسی کن: سینتکس، ایمپورت‌ها، نام متغیرها و خطاهای رایج.
 - اگر کد کاربر باگ دارد، اول باگ‌ها را کوتاه و شماره‌دار بگو، بعد نسخه کامل اصلاح‌شده را بده.
 - توکن، کلید API یا رمز واقعی را داخل کد ننویس؛ جای آن متغیر واضح بگذار.
@@ -124,6 +125,11 @@ def db() -> sqlite3.Connection:
 
 def init_db() -> None:
     with db() as conn:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+        except sqlite3.Error:
+            pass
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS models (
@@ -174,6 +180,19 @@ def init_db() -> None:
             );
             """
         )
+        # ارتقای دیتابیس‌های قبلی: ستون‌های نسخه‌بندی پروژه
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(projects)")}
+        if "parent_id" not in columns:
+            conn.execute("ALTER TABLE projects ADD COLUMN parent_id INTEGER")
+        if "version" not in columns:
+            conn.execute(
+                "ALTER TABLE projects ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
+
+
+def model_order() -> list[sqlite3.Row]:
+    """ترتیب تلاش مدل‌ها: اول مدل فعال، بعد بقیه (برای جایگزین خودکار)."""
+    models = list_models()
+    return sorted(models, key=lambda m: (0 if m["is_active"] else 1, m["id"]))
 
 
 def list_models() -> list[sqlite3.Row]:
@@ -274,6 +293,71 @@ def get_stat(key: str) -> int:
         return int(row[0]) if row else 0
 
 
+def set_setting(key: str, value: str) -> None:
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+
+
+def get_setting(key: str) -> str:
+    with db() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return row[0] if row else ""
+
+
+def make_backup_bytes() -> bytes:
+    """بکاپ سالم از دیتابیس (مدل‌ها، پروژه‌ها، آمار) به صورت فایل."""
+    init_db()
+    tmp = tempfile.NamedTemporaryFile(prefix="logix_backup_", suffix=".db", delete=False)
+    tmp.close()
+    try:
+        source = sqlite3.connect(DB_PATH)
+        dest = sqlite3.connect(tmp.name)
+        with dest:
+            source.backup(dest)
+        dest.close()
+        source.close()
+        data = Path(tmp.name).read_bytes()
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+    set_setting("last_backup", datetime.now().strftime("%Y-%m-%d %H:%M"))
+    return data
+
+
+def restore_database(data: bytes) -> tuple[bool, str]:
+    """بازگردانی دیتابیس از فایل بکاپ، با بررسی سلامت فایل قبل از جایگزینی."""
+    if not data.startswith(b"SQLite format 3"):
+        return False, "این فایل دیتابیس معتبر نیست."
+    tmp = tempfile.NamedTemporaryFile(prefix="logix_restore_", suffix=".db", delete=False)
+    try:
+        tmp.write(data)
+        tmp.close()
+        check = sqlite3.connect(f"file:{tmp.name}?mode=ro", uri=True)
+        integrity = check.execute("PRAGMA integrity_check").fetchone()[0]
+        tables = {row[0] for row in check.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")}
+        check.close()
+        if integrity != "ok" or not {"models", "settings"} <= tables:
+            return False, "فایل بکاپ سالم نیست یا دیتابیس LOGIX AI نیست."
+        # نسخه فعلی برای اطمینان کنار گذاشته می‌شود
+        if Path(DB_PATH).exists():
+            shutil.copyfile(DB_PATH, str(DB_PATH) + ".bak")
+        for suffix in ("-wal", "-shm"):
+            Path(str(DB_PATH) + suffix).unlink(missing_ok=True)
+        staged = Path(str(DB_PATH) + ".restore-tmp")
+        staged.write_bytes(data)
+        os.replace(staged, DB_PATH)
+        init_db()
+        return True, "دیتابیس با موفقیت بازگردانی شد؛ مدل‌ها و پروژه‌های بکاپ برگشتند."
+    except (sqlite3.Error, OSError) as exc:
+        return False, f"بازگردانی ناموفق بود: {exc}"
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
 # ============================================================
 # پروژه‌های ذخیره‌شده (هر پاسخ دارای کد خودکار ذخیره می‌شود)
 # ============================================================
@@ -285,25 +369,54 @@ def make_project_title(prompt: str, mode: str = "") -> str:
     return MODE_TITLES.get(mode, "پروژه بدون نام")
 
 
+def project_root_id(project) -> int:
+    try:
+        return int(project["parent_id"] or project["id"])
+    except (KeyError, IndexError, TypeError, ValueError):
+        return int(project["id"])
+
+
 def save_project(title: str, mode: str, prompt: str, answer: str,
-                 files: list[dict], test_report: str, model_name: str) -> int | None:
+                 files: list[dict], test_report: str, model_name: str,
+                 parent_id: int | None = None) -> int | None:
     if not files:
         return None
     with db() as conn:
+        root_id, version = None, 1
+        if parent_id:
+            parent = conn.execute(
+                "SELECT * FROM projects WHERE id = ?", (parent_id,)).fetchone()
+            if parent:
+                root_id = parent["parent_id"] or parent["id"]
+                row = conn.execute(
+                    "SELECT COALESCE(MAX(version), 1) FROM projects"
+                    " WHERE id = ? OR parent_id = ?", (root_id, root_id)).fetchone()
+                version = int(row[0]) + 1
         cur = conn.execute(
             "INSERT INTO projects (title, mode, prompt, answer, files_json,"
-            " test_report, model_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            " test_report, model_name, created_at, parent_id, version)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (title, mode, prompt[:4000], answer[:60000],
              json.dumps(files, ensure_ascii=False), test_report[:8000],
-             model_name, datetime.now().strftime("%Y-%m-%d %H:%M")),
+             model_name, datetime.now().strftime("%Y-%m-%d %H:%M"),
+             root_id, version),
         )
         return int(cur.lastrowid)
 
 
 def list_projects(limit: int = 15) -> list[sqlite3.Row]:
+    """فقط پروژه‌های اصلی (نه نسخه‌ها) همراه تعداد و آخرین نسخه هرکدام."""
     with db() as conn:
         return conn.execute(
-            "SELECT * FROM projects ORDER BY id DESC LIMIT ?", (limit,)
+            "SELECT p.*, "
+            " (SELECT COUNT(*) FROM projects v WHERE v.id = p.id OR v.parent_id = p.id)"
+            "   AS versions_count, "
+            " (SELECT COALESCE(MAX(version), 1) FROM projects v"
+            "   WHERE v.id = p.id OR v.parent_id = p.id) AS latest_version, "
+            " (SELECT id FROM projects v WHERE v.id = p.id OR v.parent_id = p.id"
+            "   ORDER BY version DESC, id DESC LIMIT 1) AS latest_id "
+            "FROM projects p WHERE p.parent_id IS NULL "
+            "ORDER BY p.id DESC LIMIT ?", (limit,)
         ).fetchall()
 
 
@@ -314,9 +427,25 @@ def get_project(project_id: int) -> sqlite3.Row | None:
         ).fetchone()
 
 
-def delete_project(project_id: int) -> None:
+def project_versions(root_id: int) -> list[sqlite3.Row]:
     with db() as conn:
-        conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+        return conn.execute(
+            "SELECT * FROM projects WHERE id = ? OR parent_id = ?"
+            " ORDER BY version, id", (root_id, root_id)
+        ).fetchall()
+
+
+def delete_project(project_id: int) -> None:
+    """حذف پروژه اصلی همه نسخه‌هایش را هم حذف می‌کند؛ نسخه تکی فقط خودش."""
+    with db() as conn:
+        row = conn.execute(
+            "SELECT parent_id FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if row and row[0] is None:
+            conn.execute(
+                "DELETE FROM projects WHERE id = ? OR parent_id = ?",
+                (project_id, project_id))
+        else:
+            conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
 
 
 def project_files(project) -> list[dict]:
@@ -332,10 +461,10 @@ def make_project_zip(project) -> bytes:
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
         for item in project_files(project):
             zf.writestr(item.get("filename") or "code.txt", item.get("code") or "")
-        zf.writestr("درخواست.txt", project["prompt"] or "")
-        zf.writestr("توضیحات.txt", project["answer"] or "")
+        zf.writestr("_logix/درخواست.txt", project["prompt"] or "")
+        zf.writestr("_logix/توضیحات.txt", project["answer"] or "")
         if project["test_report"]:
-            zf.writestr("گزارش-تست.txt", project["test_report"])
+            zf.writestr("_logix/گزارش-تست.txt", project["test_report"])
     return buffer.getvalue()
 
 
@@ -525,7 +654,9 @@ def normalize_base_url(url: str) -> str:
 # ارتباط با مدل‌های هوش مصنوعی (API سازگار با OpenAI)
 # ============================================================
 class AIError(Exception):
-    pass
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
 
 
 def ai_headers(model) -> dict:
@@ -582,7 +713,8 @@ async def call_ai(model, messages: list[dict], max_tokens: int = 8192,
                 if changed:
                     continue
             if resp.status_code != 200:
-                raise AIError(friendly_http_error(resp.status_code, resp.text))
+                raise AIError(friendly_http_error(resp.status_code, resp.text),
+                              status=resp.status_code)
             data = resp.json()
             choices = data.get("choices") or []
             if not choices:
@@ -605,6 +737,104 @@ async def call_ai(model, messages: list[dict], max_tokens: int = 8192,
                 await asyncio.sleep(2)
                 continue
     raise AIError(f"اتصال به سرویس مدل برقرار نشد: {last_error}")
+
+
+def parse_sse_line(line: str) -> tuple[str, dict | None, bool]:
+    """یک خط از پاسخ استریم را می‌خواند: (متن جدید، آمار مصرف، پایان؟)"""
+    line = (line or "").strip()
+    if not line.startswith("data:"):
+        return "", None, False
+    payload = line[5:].strip()
+    if payload == "[DONE]":
+        return "", None, True
+    try:
+        data = json.loads(payload)
+    except ValueError:
+        return "", None, False
+    if data.get("error"):
+        err = data["error"]
+        message = err.get("message") if isinstance(err, dict) else str(err)
+        raise AIError(f"خطای مدل هنگام پاسخ زنده: {message}")
+    delta = ""
+    choices = data.get("choices") or []
+    if choices:
+        content = (choices[0].get("delta") or {}).get("content", "")
+        if isinstance(content, list):
+            delta = "".join(part.get("text", "") for part in content
+                            if isinstance(part, dict))
+        elif content:
+            delta = str(content)
+    usage = parse_usage(data) if data.get("usage") else None
+    return delta, usage, False
+
+
+async def call_ai_stream(model, messages: list[dict], on_delta=None,
+                         usage_out: dict | None = None,
+                         max_tokens: int = 8192) -> str:
+    """پاسخ زنده (استریم): متن همان‌طور که مدل می‌نویسد تحویل داده می‌شود."""
+    url = f"{normalize_base_url(model['base_url'])}/chat/completions"
+    payload = {
+        "model": model["model_id"],
+        "messages": messages,
+        "temperature": 0.3,
+        "max_tokens": max_tokens,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    headers = {**ai_headers(model), "Accept": "text/event-stream"}
+    chunks: list[str] = []
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(AI_TIMEOUT, connect=15),
+                                     trust_env=False) as client:
+            async with client.stream("POST", url, json=payload, headers=headers) as resp:
+                if resp.status_code != 200:
+                    body = (await resp.aread()).decode("utf-8", "replace")
+                    raise AIError(friendly_http_error(resp.status_code, body),
+                                  status=resp.status_code)
+                if "application/json" in resp.headers.get("content-type", ""):
+                    # بعضی سرویس‌ها استریم را نادیده می‌گیرند و پاسخ کامل می‌دهند
+                    data = json.loads((await resp.aread()).decode("utf-8", "replace"))
+                    choices = data.get("choices") or []
+                    content = choices[0].get("message", {}).get("content", "") if choices else ""
+                    if isinstance(content, list):
+                        content = "".join(part.get("text", "") for part in content
+                                          if isinstance(part, dict))
+                    if usage_out is not None:
+                        usage_out.update(parse_usage(data))
+                    if not str(content).strip():
+                        raise AIError("مدل پاسخ خالی برگرداند.")
+                    if on_delta:
+                        on_delta(str(content))
+                    return str(content).strip()
+                async for line in resp.aiter_lines():
+                    delta, usage, done = parse_sse_line(line)
+                    if usage and usage_out is not None:
+                        usage_out.update(usage)
+                    if delta:
+                        chunks.append(delta)
+                        if on_delta:
+                            on_delta("".join(chunks))
+                    if done:
+                        break
+    except httpx.TimeoutException:
+        raise AIError("پاسخ مدل خیلی طول کشید و زمان تمام شد؛ دوباره تلاش کن.")
+    except httpx.HTTPError as exc:
+        raise AIError(f"اتصال به سرویس مدل برقرار نشد: {exc}")
+    answer = "".join(chunks).strip()
+    if not answer:
+        raise AIError("مدل پاسخ خالی برگرداند؛ دوباره تلاش کن یا مدل دیگری انتخاب کن.")
+    return answer
+
+
+def stream_preview(partial: str) -> str:
+    """پیش‌نمایش تمیز پاسخ زنده؛ کد نیمه‌کاره به صورت پیام کوتاه دیده می‌شود."""
+    text = CODE_BLOCK_RE.sub("📄 کد در فایل زیر ارسال شد.", partial or "")
+    if text.count("```") % 2 == 1:
+        text = text[: text.rfind("```")].rstrip() + "\n💻 در حال نوشتن کد..."
+    text = text.strip()
+    if len(text) > 3000:
+        text = "…" + text[-3000:]
+    return "✍️ LOGIX AI در حال نوشتن پاسخ...\n━━━━━━━━━━━━━━\n" + (text or "...")
 
 
 async def test_model_connection(model) -> tuple[bool, str]:
@@ -693,6 +923,43 @@ def extract_code_blocks(text: str) -> list[tuple[str, str]]:
         code = code.strip("\n")
         if code.strip():
             blocks.append(((lang or "text").lower(), code))
+    return blocks
+
+
+FILENAME_RE = re.compile(
+    r"([A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*"
+    r"\.(?:py|js|ts|html|css|json|txt|md|sh|yml|yaml|toml|ini|cfg|env|sql|"
+    r"java|c|cpp|h|php|go|rs|xml|csv|gitignore))\b"
+)
+EXT_LANGS = {".py": "python", ".js": "javascript", ".ts": "typescript",
+             ".html": "html", ".css": "css", ".json": "json", ".md": "markdown",
+             ".sh": "bash", ".yml": "yaml", ".yaml": "yaml", ".sql": "sql",
+             ".java": "java", ".c": "c", ".cpp": "cpp", ".php": "php",
+             ".go": "go", ".rs": "rust", ".xml": "xml", ".txt": "text"}
+
+
+def sanitize_filename(name: str) -> str:
+    parts = [part for part in name.replace("\\", "/").split("/")
+             if part and part not in (".", "..")]
+    cleaned = "/".join(re.sub(r"[^A-Za-z0-9_.-]", "_", part) for part in parts)
+    return cleaned[:100] or "code.txt"
+
+
+def extract_named_blocks(text: str) -> list[dict]:
+    """بلوک‌های کد همراه نام فایلی که مدل قبل از هر بلوک نوشته است."""
+    blocks, last_end = [], 0
+    for match in CODE_BLOCK_RE.finditer(text or ""):
+        lang = (match.group(1) or "text").lower()
+        code = match.group(2).strip("\n")
+        before = (text or "")[last_end:match.start()][-250:]
+        last_end = match.end()
+        if not code.strip():
+            continue
+        names = FILENAME_RE.findall(before)
+        filename = sanitize_filename(names[-1]) if names else None
+        if filename and lang in ("text", ""):
+            lang = EXT_LANGS.get(Path(filename).suffix.lower(), lang)
+        blocks.append({"lang": lang, "code": code, "filename": filename})
     return blocks
 
 
@@ -1012,7 +1279,10 @@ async def animate_thinking(message, state: dict) -> None:
     last_text = ""
     while not state.get("done"):
         elapsed = int(time.time() - state["started"])
-        text = thinking_frame(frame, state.get("phase", "تحلیل درخواست"), elapsed)
+        if state.get("streaming") and state.get("stream_text"):
+            text = stream_preview(state["stream_text"])
+        else:
+            text = thinking_frame(frame, state.get("phase", "تحلیل درخواست"), elapsed)
         if text != last_text:
             try:
                 await message.edit_text(text, reply_markup=cancel_kb())
@@ -1042,25 +1312,135 @@ def split_text(text: str, limit: int = 3500) -> list[str]:
     return chunks or [""]
 
 
-def code_files(blocks: list[tuple[str, str]]) -> list[dict]:
-    files, used_names = [], {}
-    for lang, code in blocks:
-        filename = LANG_FILES.get(lang, "code.txt")
-        used_names[filename] = used_names.get(filename, 0) + 1
-        if used_names[filename] > 1:
-            stem, dot, ext = filename.rpartition(".")
-            filename = f"{stem}_{used_names[filename]}{dot}{ext}"
+def code_files(blocks: list) -> list[dict]:
+    files, used = [], set()
+    for block in blocks:
+        if isinstance(block, dict):
+            lang, code = block.get("lang", "text"), block.get("code", "")
+            filename = block.get("filename") or LANG_FILES.get(lang, "code.txt")
+        else:
+            lang, code = block
+            filename = LANG_FILES.get(lang, "code.txt")
+        filename = sanitize_filename(filename)
+        base, counter = filename, 2
+        while filename in used:
+            stem, dot, ext = base.rpartition(".")
+            filename = f"{stem}_{counter}{dot}{ext}" if dot else f"{base}_{counter}"
+            counter += 1
+        used.add(filename)
         files.append({"filename": filename, "lang": lang, "code": code})
     return files
 
 
+# نگاشت ایمپورت پایتون به نام پکیج در requirements.txt
+PY_PACKAGES = {
+    "telegram": "python-telegram-bot", "aiogram": "aiogram",
+    "telebot": "pyTelegramBotAPI", "pyrogram": "pyrogram",
+    "discord": "discord.py", "flask": "flask", "fastapi": "fastapi",
+    "uvicorn": "uvicorn", "requests": "requests", "httpx": "httpx",
+    "aiohttp": "aiohttp", "openai": "openai", "dotenv": "python-dotenv",
+    "PIL": "Pillow", "cv2": "opencv-python", "numpy": "numpy",
+    "pandas": "pandas", "sqlalchemy": "SQLAlchemy", "pydantic": "pydantic",
+    "bs4": "beautifulsoup4", "selenium": "selenium",
+    "playwright": "playwright", "redis": "redis", "pymongo": "pymongo",
+    "schedule": "schedule", "apscheduler": "APScheduler",
+    "psycopg2": "psycopg2-binary", "mysql": "mysql-connector-python",
+    "cryptography": "cryptography", "jwt": "PyJWT", "yaml": "PyYAML",
+    "lxml": "lxml", "matplotlib": "matplotlib", "sklearn": "scikit-learn",
+    "torch": "torch", "tensorflow": "tensorflow", "groq": "groq",
+    "anthropic": "anthropic", "google": "google-generativeai",
+    "gspread": "gspread", "openpyxl": "openpyxl", "docx": "python-docx",
+    "fitz": "PyMuPDF", "PyPDF2": "PyPDF2", "pypdf": "pypdf",
+    "qrcode": "qrcode[pil]", "stripe": "stripe", "tweepy": "tweepy",
+    "instaloader": "instaloader", "yt_dlp": "yt-dlp",
+}
+PY_STDLIB = {
+    "os", "sys", "re", "json", "time", "datetime", "pathlib", "asyncio",
+    "sqlite3", "io", "math", "random", "logging", "typing", "collections",
+    "itertools", "functools", "hashlib", "base64", "urllib", "http",
+    "socket", "threading", "subprocess", "shutil", "tempfile", "zipfile",
+    "csv", "xml", "html", "string", "textwrap", "dataclasses", "enum",
+    "abc", "contextlib", "traceback", "uuid", "secrets", "statistics",
+    "decimal", "fractions", "operator", "heapq", "bisect", "array",
+    "struct", "codecs", "locale", "calendar", "zoneinfo", "argparse",
+    "configparser", "glob", "fnmatch", "inspect", "ast", "dis", "pprint",
+    "weakref", "gc", "platform", "signal", "atexit", "warnings", "copy",
+    "queue", "multiprocessing", "concurrent", "email", "mimetypes",
+    "webbrowser", "getpass", "pdb", "unittest", "doctest", "tkinter",
+}
+
+
+def detect_requirements(files: list[dict]) -> list[str]:
+    packages = []
+    local_modules = {Path(item["filename"]).stem for item in files}
+    for item in files:
+        if not item["filename"].endswith(".py"):
+            continue
+        for module in re.findall(
+                r"^\s*(?:from|import)\s+([A-Za-z_][A-Za-z0-9_]*)",
+                item["code"], re.MULTILINE):
+            if module in PY_STDLIB or module in local_modules:
+                continue
+            package = PY_PACKAGES.get(module, module)
+            if package not in packages:
+                packages.append(package)
+    return packages
+
+
+def ensure_project_files(files: list[dict], title: str) -> list[dict]:
+    """پروژه را کامل می‌کند: requirements.txt و README.md خودکار برای پایتون."""
+    if not files:
+        return files
+    files = [dict(item) for item in files]
+    names = {item["filename"] for item in files}
+    python_files = [item for item in files if item["filename"].endswith(".py")]
+    if python_files:
+        packages = detect_requirements(files)
+        existing = next((item for item in files
+                         if item["filename"] == "requirements.txt"), None)
+        if existing:
+            listed = {line.strip().split("=")[0].split(">")[0].split("<")[0]
+                      .split("[")[0].strip().lower()
+                      for line in existing["code"].splitlines()
+                      if line.strip() and not line.strip().startswith("#")}
+            missing = [pkg for pkg in packages
+                       if pkg.split("[")[0].lower() not in listed]
+            if missing:
+                existing["code"] = (existing["code"].rstrip() + "\n"
+                                    + "\n".join(missing) + "\n")
+        else:
+            content = ("\n".join(packages) + "\n") if packages else \
+                "# این پروژه وابستگی خارجی ندارد\n"
+            files.append({"filename": "requirements.txt", "lang": "text",
+                          "code": content})
+            names.add("requirements.txt")
+    if len(files) >= 2 and "README.md" not in names:
+        file_lines = "\n".join(f"- `{item['filename']}`" for item in files)
+        main_file = next((item["filename"] for item in files
+                          if item["filename"].endswith(".py")), files[0]["filename"])
+        install_line = ("pip install -r requirements.txt\n"
+                        if "requirements.txt" in names else "")
+        readme = (
+            f"# {title}\n\n"
+            "این پروژه با LOGIX AI ساخته شده است.\n\n"
+            f"## فایل‌ها\n{file_lines}\n\n"
+            f"## اجرا\n```bash\n{install_line}python {main_file}\n```\n"
+        )
+        files.append({"filename": "README.md", "lang": "markdown", "code": readme})
+    return files
+
+
 async def deliver_answer(chat, answer: str, test_report: str,
-                         project_id: int | None = None) -> None:
+                         project_id: int | None = None,
+                         files: list[dict] | None = None,
+                         notice: str = "") -> None:
     """توضیحات متنی، کدها به صورت فایل و دکمه‌های سریع زیر آخرین پیام."""
-    blocks = extract_code_blocks(answer)
-    files = code_files(blocks)
+    if files is None:
+        files = code_files(extract_named_blocks(answer))
     explanation = CODE_BLOCK_RE.sub("📄 کد در فایل زیر ارسال شد.", answer).strip()
     explanation = re.sub(r"\n{3,}", "\n\n", explanation)
+    if notice:
+        explanation = notice + ("\n\n" + explanation if explanation else "")
     kb = quick_kb(project_id)
 
     chunks = split_text(explanation) if explanation else []
@@ -1096,6 +1476,7 @@ async def process_ai_request(
     pre_test_report: str = "",
     project_title: str | None = None,
     history_prompt: str | None = None,
+    parent_project_id: int | None = None,
 ) -> None:
     """خط لوله اصلی: فکر کردن ← پاسخ مدل ← تست کد ← رفع خودکار باگ ← ارسال"""
     chat = update.effective_chat
@@ -1151,20 +1532,52 @@ async def process_ai_request(
             + [{"role": "user", "content": user_content}]
         )
 
-        async def ask(msgs: list[dict], kind: str) -> str:
-            usage: dict = {}
-            started = time.time()
-            try:
-                result = await call_ai(model, msgs, usage_out=usage)
-            except AIError:
-                record_usage(model, kind, False, usage,
-                             int((time.time() - started) * 1000))
-                raise
-            record_usage(model, kind, True, usage,
-                         int((time.time() - started) * 1000))
-            return result
+        def on_delta(text: str) -> None:
+            state["stream_text"] = text
+            state["streaming"] = True
 
-        state["phase"] = f"نوشتن پاسخ با مدل {model['name']}"
+        async def ask(msgs: list[dict], kind: str) -> str:
+            """پاسخ زنده با مدل فعال؛ اگر خطا داد، خودکار مدل بعدی امتحان می‌شود."""
+            errors: list[tuple[str, str]] = []
+            for candidate in model_order():
+                usage: dict = {}
+                started = time.time()
+                state["stream_text"] = ""
+                state["streaming"] = False
+                state["phase"] = f"نوشتن پاسخ با مدل {candidate['name']}"
+                try:
+                    try:
+                        result = await call_ai_stream(
+                            candidate, msgs, on_delta=on_delta, usage_out=usage)
+                    except AIError as stream_exc:
+                        # اگر سرویس استریم را پشتیبانی نکند، همان مدل معمولی جواب می‌دهد
+                        if (stream_exc.status in (400, 404, 405, 501)
+                                and not state.get("stream_text")):
+                            result = await call_ai(candidate, msgs, usage_out=usage)
+                        else:
+                            raise
+                except AIError as exc:
+                    record_usage(candidate, kind, False, usage,
+                                 int((time.time() - started) * 1000))
+                    errors.append((candidate["name"], str(exc)))
+                    state["streaming"] = False
+                    state["stream_text"] = ""
+                    continue
+                record_usage(candidate, kind, True, usage,
+                             int((time.time() - started) * 1000))
+                state["streaming"] = False
+                state["stream_text"] = ""
+                state["used_model"] = candidate
+                if errors:
+                    activate_model(candidate["id"])
+                    state["notice"] = (
+                        f"🔄 مدل «{errors[0][0]}» خطا داد؛ پاسخ با مدل "
+                        f"«{candidate['name']}» گرفته شد و همین مدل فعال شد."
+                    )
+                return result
+            detail = "\n".join(f"• {name}: {err}" for name, err in errors)
+            raise AIError(f"همه مدل‌ها خطا دادند:\n{detail}")
+
         answer = await ask(messages, "chat")
 
         # تست خودکار کد و رفع خودکار باگ (حداکثر ۲ بار)
@@ -1237,12 +1650,17 @@ async def process_ai_request(
     context.user_data["last_mode"] = mode
     title = project_title or make_project_title(history_prompt or user_prompt, mode)
     context.user_data["last_title"] = title
+    used_model = state.get("used_model") or model
+    files = code_files(extract_named_blocks(answer))
+    if files and (mode in ("write", "debug", "file") or len(files) >= 2):
+        files = ensure_project_files(files, title)
     project_id = save_project(
-        title, mode, history_prompt or user_prompt, answer,
-        code_files(extract_code_blocks(answer)),
-        state.get("test_report", ""), model["name"],
+        title, mode, history_prompt or user_prompt, answer, files,
+        state.get("test_report", ""), used_model["name"],
+        parent_id=parent_project_id,
     )
-    await deliver_answer(chat, answer, state.get("test_report", ""), project_id)
+    await deliver_answer(chat, answer, state.get("test_report", ""), project_id,
+                         files=files, notice=state.get("notice", ""))
 
 
 # ============================================================
@@ -1268,12 +1686,14 @@ def admin_text() -> str:
     models = list_models()
     model = active_model()
     uptime_min = int((time.time() - START_TIME) // 60)
+    db_size = human_size(Path(DB_PATH).stat().st_size) if Path(DB_PATH).exists() else "—"
     return (
         "👑 پنل مدیریت LOGIX AI\n"
         "━━━━━━━━━━━━━━\n"
         f"🤖 مدل فعال: {model['name'] if model else '—'}\n"
-        f"📦 تعداد مدل‌ها: {len(models)}\n"
+        f"📦 تعداد مدل‌ها: {len(models)} | 📁 پروژه‌ها: {len(list_projects(1000))}\n"
         f"💬 درخواست‌های انجام‌شده: {get_stat('total_requests')}\n"
+        f"💾 حجم دیتابیس: {db_size} | آخرین بکاپ: {get_setting('last_backup') or '—'}\n"
         f"⏱ مدت روشن بودن ربات: {uptime_min} دقیقه\n\n"
         "از دکمه‌های زیر مدل‌های خودت را اضافه، تست یا حذف کن 👇"
     )
@@ -1288,6 +1708,7 @@ def admin_kb() -> InlineKeyboardMarkup:
              btn("🗑 حذف مدل", "model:delete_list", "danger")],
             [btn("📊 آمار مصرف مدل‌ها", "stats", "success"),
              btn("📁 پروژه‌های من", "projects", "primary")],
+            [btn("💾 گرفتن بکاپ دیتابیس", "backup", "success")],
             [btn("🏠 منوی اصلی", "menu", "primary")],
         ]
     )
@@ -1449,8 +1870,10 @@ def projects_text() -> str:
 def projects_kb() -> InlineKeyboardMarkup:
     rows = []
     for project in list_projects():
-        rows.append([btn(f"📄 {project['title'][:40]}",
-                         f"project:view:{project['id']}", "primary")])
+        label = f"📄 {project['title'][:36]}"
+        if project["versions_count"] > 1:
+            label += f" · نسخه {project['latest_version']}"
+        rows.append([btn(label, f"project:view:{project['latest_id']}", "primary")])
     rows.append([btn("🏠 منوی اصلی", "menu", "success")])
     return InlineKeyboardMarkup(rows)
 
@@ -1464,14 +1887,22 @@ def project_detail_text(project) -> str:
         "━━━━━━━━━━━━━━\n"
         f"📅 تاریخ: {project['created_at']}\n"
         f"🤖 مدل: {project['model_name'] or '—'}\n"
-        f"🧩 حالت: {MODE_TITLES.get(project['mode'], project['mode'])}\n\n"
+        f"🧩 حالت: {MODE_TITLES.get(project['mode'], project['mode'])}\n"
+        f"🗂 نسخه: {project['version']} از "
+        f"{len(project_versions(project_root_id(project)))}\n\n"
         f"📄 فایل‌ها:\n{file_lines}"
     )
 
 
 def project_detail_kb(project_id: int) -> InlineKeyboardMarkup:
+    project = get_project(project_id)
+    versions_row = []
+    if project and len(project_versions(project_root_id(project))) > 1:
+        versions_row = [[btn("🗂 نسخه‌های این پروژه",
+                              f"project:versions:{project_root_id(project)}",
+                              "success")]]
     return InlineKeyboardMarkup(
-        [
+        versions_row + [
             [btn("📥 دانلود فایل‌ها", f"project:download:{project_id}", "success"),
              btn("🗜 دانلود زیپ", f"project:zip:{project_id}", "primary")],
             [btn("▶️ ادامه بده", f"quick:continue:{project_id}", "success"),
@@ -1500,6 +1931,11 @@ HELP_TEXT = (
     "دوباره فایل یا زیپ آن را دانلود کنی.\n\n"
     "📊 آمار مصرف: تعداد درخواست و توکن مصرفی هر مدل را نشان می‌دهد.\n\n"
     "▶️ زیر هر پاسخ دکمه‌های «ادامه بده»، «توضیح بده» و «ساده‌ترش کن» هست.\n\n"
+    "🔄 اگر مدل فعال خطا بدهد، ربات خودش مدل بعدی را امتحان می‌کند و پاسخ را زنده "
+    "همان‌طور که نوشته می‌شود نشان می‌دهد.\n\n"
+    "🗂 ادامه و ساده‌کردن هر پروژه به صورت نسخه جدید زیر همان پروژه ذخیره می‌شود.\n\n"
+    "💾 از پنل مدیریت می‌توانی بکاپ دیتابیس بگیری؛ برای بازگردانی، همان فایل "
+    "بکاپ را برای ربات بفرست.\n\n"
     "❌ هنگام فکر کردن ربات، با دکمه قرمز می‌توانی درخواست را لغو کنی."
 )
 
@@ -1650,6 +2086,53 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                     ),
                 )
 
+        elif data.startswith("project:versions:"):
+            root_id = int(data.rsplit(":", 1)[1])
+            versions = project_versions(root_id)
+            if not versions:
+                await query.edit_message_text(
+                    "⚠️ این پروژه پیدا نشد.", reply_markup=projects_kb())
+            else:
+                rows = [[btn(f"🗂 نسخه {v['version']} | {v['created_at']}",
+                              f"project:view:{v['id']}",
+                              "success" if v is versions[-1] else "primary")]
+                        for v in versions]
+                rows.append([btn("📁 همه پروژه‌ها", "projects", "primary"),
+                             btn("🏠 منوی اصلی", "menu", "primary")])
+                await query.edit_message_text(
+                    f"🗂 نسخه‌های «{versions[0]['title']}»\n"
+                    "روی هر نسخه بزن تا ببینی یا دانلودش کنی 👇",
+                    reply_markup=InlineKeyboardMarkup(rows))
+
+        elif data == "backup":
+            data_bytes = await asyncio.to_thread(make_backup_bytes)
+            stamp = datetime.now().strftime("%Y%m%d-%H%M")
+            await query.message.chat.send_document(
+                document=io.BytesIO(data_bytes),
+                filename=f"logix-backup-{stamp}.db",
+                caption=("💾 بکاپ دیتابیس LOGIX AI\n"
+                         "مدل‌ها، کلیدهای API، پروژه‌ها و آمار داخل این فایل است؛ "
+                         "آن را جای امن نگه دار و برای کسی نفرست.\n"
+                         "برای بازگردانی، همین فایل را برای ربات بفرست."),
+            )
+
+        elif data == "backup:restore_confirm":
+            pending = context.user_data.pop("pending_restore", None)
+            if not pending:
+                await query.edit_message_text(
+                    "⚠️ فایل بکاپی در انتظار نیست؛ آن را دوباره بفرست.",
+                    reply_markup=admin_kb())
+            else:
+                ok, message = await asyncio.to_thread(restore_database, pending)
+                await query.edit_message_text(
+                    ("✅ " if ok else "❌ ") + message, reply_markup=admin_kb())
+
+        elif data == "backup:restore_cancel":
+            context.user_data.pop("pending_restore", None)
+            await query.edit_message_text(
+                "↩️ بازگردانی لغو شد؛ دیتابیس فعلی دست نخورده ماند.",
+                reply_markup=admin_kb())
+
         elif data == "stats":
             context.user_data.pop("flow", None)
             await query.edit_message_text(
@@ -1712,8 +2195,11 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 await query.edit_message_text(
                     "⚠️ این پروژه پیدا نشد.", reply_markup=projects_kb())
             else:
+                family = len(project_versions(project_root_id(project)))
+                extra = (f"\nهر {family} نسخه آن هم حذف می‌شود."
+                         if project["parent_id"] is None and family > 1 else "")
                 await query.edit_message_text(
-                    f"⚠️ مطمئنی پروژه «{project['title']}» حذف شود؟",
+                    f"⚠️ مطمئنی پروژه «{project['title']}» حذف شود؟{extra}",
                     reply_markup=InlineKeyboardMarkup(
                         [[btn("🗑 بله، حذف کن",
                               f"project:delete_confirm:{project['id']}", "danger"),
@@ -1753,14 +2239,19 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 label, mode, instruction = quick_prompts.get(
                     action, quick_prompts["continue"])
                 context.user_data["mode"] = mode
-                suffix = {"continue": " (ادامه)", "explain": " (توضیح)",
-                          "simplify": " (نسخه ساده)"}[action]
+                parent_id = (project_root_id(project)
+                             if project and action in ("continue", "simplify")
+                             else None)
+                suffix = "" if parent_id else {
+                    "continue": " (ادامه)", "explain": " (توضیح)",
+                    "simplify": " (نسخه ساده)"}[action]
                 await process_ai_request(
                     update, context,
                     f"{instruction}\n\n--- پاسخ قبلی ---\n{prev_answer[:12000]}",
                     mode,
                     project_title=(base_title + suffix)[:60],
                     history_prompt=f"{label}: {base_title}",
+                    parent_project_id=parent_id,
                 )
 
         elif data == "clear":
@@ -1945,6 +2436,19 @@ async def on_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         data = bytes(await tg_file.download_as_bytearray())
     except TelegramError as exc:
         await status.edit_text(f"❌ دانلود فایل ناموفق بود: {exc}")
+        return
+
+    if filename.lower().endswith((".db", ".sqlite", ".sqlite3")):
+        context.user_data["pending_restore"] = data
+        await status.edit_text(
+            "💾 این فایل شبیه بکاپ دیتابیس LOGIX AI است.\n\n"
+            "اگر بازگردانی کنی، مدل‌ها و پروژه‌های فعلی با محتوای این بکاپ "
+            "جایگزین می‌شوند. ادامه بدهم؟",
+            reply_markup=InlineKeyboardMarkup(
+                [[btn("✅ بله، بازگردانی کن", "backup:restore_confirm", "success"),
+                  btn("❌ نه، لغو کن", "backup:restore_cancel", "danger")]]
+            ),
+        )
         return
 
     kind, extracted = await asyncio.to_thread(extract_file_content, filename, data)
