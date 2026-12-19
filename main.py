@@ -1,0 +1,1598 @@
+# -*- coding: utf-8 -*-
+"""
+LOGIX AI - ربات تلگرامی شخصی کدنویسی
+فقط دو مورد زیر را ویرایش کن: توکن ربات و آیدی عددی خودت.
+"""
+from __future__ import annotations
+
+import ast
+import asyncio
+import base64
+import hashlib
+import io
+import json
+import logging
+import mimetypes
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+from datetime import datetime
+from pathlib import Path
+from xml.etree import ElementTree
+
+import httpx
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ChatAction
+from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError, TimedOut
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+from telegram.request import HTTPXRequest
+
+# ============================================================
+# ⚙️ فقط همین دو خط را تغییر بده
+# ============================================================
+BOT_TOKEN = "توکن_ربات_را_اینجا_بگذار"
+ADMIN_ID = 0  # آیدی عددی تلگرام خودت، مثال: 123456789
+# ============================================================
+
+# اگر در هاست متغیر محیطی تنظیم شده باشد، همان استفاده می‌شود.
+BOT_TOKEN = os.getenv("BOT_TOKEN", BOT_TOKEN).strip()
+try:
+    ADMIN_ID = int(os.getenv("ADMIN_ID", str(ADMIN_ID)))
+except ValueError:
+    ADMIN_ID = 0
+
+BASE_DIR = Path(__file__).resolve().parent
+DB_PATH = Path(os.getenv("LOGIX_DB", str(BASE_DIR / "logix.db")))
+START_TIME = time.time()
+MAX_FILE_SIZE = 20 * 1024 * 1024          # محدودیت دانلود فایل توسط ربات تلگرام
+MAX_TEXT_CHARS = 60_000                    # حداکثر متن استخراج‌شده از هر فایل
+AI_TIMEOUT = 180                           # ثانیه
+CODE_TIMEOUT = 8                           # ثانیه برای اجرای آزمایشی کد
+
+logging.basicConfig(
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    level=logging.INFO,
+)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logger = logging.getLogger("LOGIX-AI")
+
+SYSTEM_PROMPT = """تو LOGIX AI هستی؛ یک مهندس نرم‌افزار ارشد و دستیار شخصی کدنویسی.
+قوانین پاسخ:
+- همیشه به زبان فارسی روان و ساده پاسخ بده، مگر کاربر زبان دیگری بخواهد.
+- وقتی کد می‌خواهی بنویسی، کد کامل و آماده اجرا بده؛ تکه‌کد ناقص و جای خالی (TODO) نگذار.
+- کد را همیشه داخل بلوک کد مارک‌داون با نام زبان بگذار، مثال: ```python
+- اگر چند فایل لازم است، برای هر فایل یک بلوک کد جدا بده و قبل از هر بلوک نام فایل را بنویس.
+- قبل از ارسال، ذهنی کد را بررسی کن: سینتکس، ایمپورت‌ها، نام متغیرها و خطاهای رایج.
+- اگر کد کاربر باگ دارد، اول باگ‌ها را کوتاه و شماره‌دار بگو، بعد نسخه کامل اصلاح‌شده را بده.
+- توکن، کلید API یا رمز واقعی را داخل کد ننویس؛ جای آن متغیر واضح بگذار.
+- توضیحات را کوتاه و کاربردی نگه دار و در پایان فقط قدم بعدی لازم را بگو.
+"""
+
+PROVIDERS = {
+    "openai": ("OpenAI", "https://api.openai.com/v1"),
+    "openrouter": ("OpenRouter", "https://openrouter.ai/api/v1"),
+    "groq": ("Groq", "https://api.groq.com/openai/v1"),
+    "deepseek": ("DeepSeek", "https://api.deepseek.com"),
+    "together": ("Together AI", "https://api.together.xyz/v1"),
+    "gemini": ("Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai"),
+    "custom": ("سایت دیگر (سفارشی)", ""),
+}
+
+MODE_TITLES = {
+    "write": "💻 نوشتن کد",
+    "debug": "🐞 تست و رفع باگ",
+    "chat": "💬 چت کدنویسی",
+    "file": "📎 تحلیل فایل",
+}
+
+MODE_INSTRUCTIONS = {
+    "write": "درخواست کاربر را به کد کامل و آماده اجرا تبدیل کن.",
+    "debug": (
+        "کد کاربر را دقیق بررسی کن. باگ‌ها و علت هرکدام را کوتاه بگو، "
+        "سپس نسخه کامل اصلاح‌شده کد را داخل بلوک کد بده."
+    ),
+    "chat": "به سؤال کدنویسی کاربر پاسخ بده و اگر لازم بود مثال کد کامل بده.",
+    "file": "فایل ارسالی کاربر را تحلیل کن؛ اگر کد است باگ‌هایش را پیدا و نسخه اصلاح‌شده بده.",
+}
+
+
+# ============================================================
+# دیتابیس (مدل‌ها، حافظه گفتگو و آمار) - خودکار ساخته می‌شود
+# ============================================================
+def db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db() -> None:
+    with db() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS models (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                base_url TEXT NOT NULL,
+                api_key TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                is_active INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            """
+        )
+
+
+def list_models() -> list[sqlite3.Row]:
+    with db() as conn:
+        return conn.execute("SELECT * FROM models ORDER BY id").fetchall()
+
+
+def get_model(model_id: int) -> sqlite3.Row | None:
+    with db() as conn:
+        return conn.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone()
+
+
+def active_model() -> sqlite3.Row | None:
+    with db() as conn:
+        row = conn.execute(
+            "SELECT * FROM models WHERE is_active = 1 ORDER BY id LIMIT 1"
+        ).fetchone()
+        if row is None:
+            row = conn.execute("SELECT * FROM models ORDER BY id LIMIT 1").fetchone()
+        return row
+
+
+def add_model(name: str, provider: str, base_url: str, api_key: str, model_id: str) -> int:
+    with db() as conn:
+        count = conn.execute("SELECT COUNT(*) FROM models").fetchone()[0]
+        cur = conn.execute(
+            "INSERT INTO models (name, provider, base_url, api_key, model_id, is_active, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                name, provider, base_url, api_key, model_id,
+                1 if count == 0 else 0,
+                datetime.now().strftime("%Y-%m-%d %H:%M"),
+            ),
+        )
+        return int(cur.lastrowid)
+
+
+def activate_model(model_id: int) -> None:
+    with db() as conn:
+        conn.execute("UPDATE models SET is_active = 0")
+        conn.execute("UPDATE models SET is_active = 1 WHERE id = ?", (model_id,))
+
+
+def delete_model(model_id: int) -> None:
+    with db() as conn:
+        was_active = conn.execute(
+            "SELECT is_active FROM models WHERE id = ?", (model_id,)
+        ).fetchone()
+        conn.execute("DELETE FROM models WHERE id = ?", (model_id,))
+        if was_active and was_active[0]:
+            nxt = conn.execute("SELECT id FROM models ORDER BY id LIMIT 1").fetchone()
+            if nxt:
+                conn.execute("UPDATE models SET is_active = 1 WHERE id = ?", (nxt[0],))
+
+
+def save_history(user_id: int, role: str, content: str) -> None:
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO history (user_id, role, content, created_at) VALUES (?, ?, ?, ?)",
+            (user_id, role, content[:8000], datetime.now().strftime("%Y-%m-%d %H:%M")),
+        )
+        conn.execute(
+            "DELETE FROM history WHERE user_id = ? AND id NOT IN "
+            "(SELECT id FROM history WHERE user_id = ? ORDER BY id DESC LIMIT 30)",
+            (user_id, user_id),
+        )
+
+
+def load_history(user_id: int, limit: int = 12) -> list[dict]:
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT role, content FROM history WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+            (user_id, limit),
+        ).fetchall()
+    return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
+
+
+def clear_history(user_id: int) -> None:
+    with db() as conn:
+        conn.execute("DELETE FROM history WHERE user_id = ?", (user_id,))
+
+
+def bump_stat(key: str) -> int:
+    with db() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        value = int(row[0]) + 1 if row else 1
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, str(value)),
+        )
+        return value
+
+
+def get_stat(key: str) -> int:
+    with db() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return int(row[0]) if row else 0
+
+
+# ============================================================
+# دکمه‌های شیشه‌ای رنگی
+# style: primary = آبی | success = سبز | danger = قرمز
+# ============================================================
+def btn(text: str, data: str, style: str = "primary") -> InlineKeyboardButton:
+    return InlineKeyboardButton(text, callback_data=data, style=style)
+
+
+def main_menu_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [btn("💻 نوشتن کد", "mode:write", "primary"),
+             btn("🐞 تست و رفع باگ", "mode:debug", "success")],
+            [btn("💬 چت کدنویسی", "mode:chat", "primary"),
+             btn("📎 ارسال فایل", "mode:file", "success")],
+            [btn("🤖 مدل‌های من", "models", "primary"),
+             btn("👑 پنل مدیریت", "admin", "success")],
+            [btn("🧹 پاک‌کردن حافظه", "clear", "danger"),
+             btn("ℹ️ راهنما", "help", "primary")],
+        ]
+    )
+
+
+def back_kb(target: str = "menu", label: str = "🏠 منوی اصلی") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[btn(label, target, "primary")]])
+
+
+def cancel_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[btn("❌ لغو درخواست", "cancel", "danger")]])
+
+
+def after_answer_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [btn("💻 درخواست جدید", "mode:write", "primary"),
+             btn("🐞 تست کد دیگر", "mode:debug", "success")],
+            [btn("🏠 منوی اصلی", "menu", "primary")],
+        ]
+    )
+
+
+def welcome_text() -> str:
+    model = active_model()
+    model_line = (
+        f"🤖 مدل فعال: {model['name']} ({model['model_id']})"
+        if model
+        else "⚠️ هنوز مدلی اضافه نشده؛ از پنل مدیریت اولین مدل را اضافه کن."
+    )
+    return (
+        "🤖 LOGIX AI\n"
+        "━━━━━━━━━━━━━━\n"
+        "سلام عرفان 👋\n"
+        "دستیار شخصی کدنویسی تو آماده است.\n\n"
+        f"{model_line}\n\n"
+        "از دکمه‌های زیر شروع کن 👇"
+    )
+
+
+def is_admin(update: Update) -> bool:
+    user = update.effective_user
+    return bool(user and ADMIN_ID and user.id == ADMIN_ID)
+
+
+async def deny(update: Update) -> None:
+    text = "⛔ این ربات شخصی است و فقط برای مالک آن فعال است."
+    if update.callback_query:
+        await update.callback_query.answer(text, show_alert=True)
+    elif update.effective_message:
+        await update.effective_message.reply_text(text)
+
+
+def mask_key(key: str) -> str:
+    key = key.strip()
+    if len(key) <= 8:
+        return "••••••••"
+    return f"{key[:4]}••••••••{key[-4:]}"
+
+
+def normalize_base_url(url: str) -> str:
+    url = url.strip().rstrip("/")
+    if url.endswith("/chat/completions"):
+        url = url[: -len("/chat/completions")]
+    return url.rstrip("/")
+
+
+# ============================================================
+# ارتباط با مدل‌های هوش مصنوعی (API سازگار با OpenAI)
+# ============================================================
+class AIError(Exception):
+    pass
+
+
+def ai_headers(model) -> dict:
+    headers = {
+        "Authorization": f"Bearer {model['api_key']}",
+        "Content-Type": "application/json",
+    }
+    if "openrouter" in model["base_url"]:
+        headers["HTTP-Referer"] = "https://t.me"
+        headers["X-Title"] = "LOGIX AI"
+    return headers
+
+
+def friendly_http_error(status: int, body: str) -> str:
+    hints = {
+        400: "درخواست برای این مدل معتبر نیست (شاید نام مدل یا فرمت فایل پشتیبانی نمی‌شود).",
+        401: "کلید API اشتباه یا منقضی شده است.",
+        403: "دسترسی با این کلید API مجاز نیست.",
+        404: "مدل یا آدرس API پیدا نشد؛ نام مدل و Base URL را بررسی کن.",
+        429: "محدودیت درخواست یا موجودی API تمام شده است؛ کمی بعد دوباره تلاش کن.",
+    }
+    hint = hints.get(status, "خطای سمت سرویس مدل رخ داد.")
+    detail = re.sub(r"\s+", " ", body or "")[:300]
+    return f"خطای {status}: {hint}" + (f"\nجزئیات سرویس: {detail}" if detail else "")
+
+
+async def call_ai(model, messages: list[dict], max_tokens: int = 8192) -> str:
+    url = f"{normalize_base_url(model['base_url'])}/chat/completions"
+    payload = {
+        "model": model["model_id"],
+        "messages": messages,
+        "temperature": 0.3,
+        "max_tokens": max_tokens,
+    }
+    last_error: Exception | None = None
+    for attempt in range(3):
+        try:
+            async with httpx.AsyncClient(timeout=AI_TIMEOUT, trust_env=False) as client:
+                resp = await client.post(url, json=payload, headers=ai_headers(model))
+            if resp.status_code >= 500 and attempt == 0:
+                await asyncio.sleep(2)
+                continue
+            if resp.status_code == 400 and attempt < 2:
+                # سازگاری با مدل‌های استدلالی که پارامترهای متفاوتی می‌خواهند
+                body = resp.text.lower()
+                changed = False
+                if "max_completion_tokens" in body and "max_tokens" in payload:
+                    payload["max_completion_tokens"] = payload.pop("max_tokens")
+                    changed = True
+                if "temperature" in body and "temperature" in payload:
+                    payload.pop("temperature")
+                    changed = True
+                if changed:
+                    continue
+            if resp.status_code != 200:
+                raise AIError(friendly_http_error(resp.status_code, resp.text))
+            data = resp.json()
+            choices = data.get("choices") or []
+            if not choices:
+                raise AIError("مدل پاسخ خالی برگرداند؛ دوباره تلاش کن یا مدل دیگری انتخاب کن.")
+            content = choices[0].get("message", {}).get("content", "")
+            if isinstance(content, list):  # بعضی مدل‌ها پاسخ را تکه‌تکه می‌دهند
+                content = "".join(
+                    part.get("text", "") for part in content if isinstance(part, dict)
+                )
+            if not str(content).strip():
+                raise AIError("مدل پاسخ خالی برگرداند؛ دوباره تلاش کن یا مدل دیگری انتخاب کن.")
+            return str(content).strip()
+        except httpx.TimeoutException:
+            raise AIError("پاسخ مدل خیلی طول کشید و زمان تمام شد؛ دوباره تلاش کن.")
+        except httpx.HTTPError as exc:
+            last_error = exc
+            if attempt == 0:
+                await asyncio.sleep(2)
+                continue
+    raise AIError(f"اتصال به سرویس مدل برقرار نشد: {last_error}")
+
+
+async def test_model_connection(model) -> tuple[bool, str]:
+    """تست واقعی مدل با یک درخواست کوچک. خروجی: (موفق؟، پیام)"""
+    started = time.time()
+    try:
+        answer = await call_ai(
+            model,
+            [{"role": "user", "content": "فقط بنویس: OK"}],
+            max_tokens=512,
+        )
+        elapsed = time.time() - started
+        return True, f"✅ مدل سالم است و پاسخ داد ({elapsed:.1f} ثانیه)\nپاسخ تست: {answer[:100]}"
+    except AIError as exc:
+        return False, f"❌ تست مدل ناموفق بود.\n{exc}"
+
+
+async def transcribe_audio(model, filename: str, data: bytes) -> str | None:
+    """تبدیل صدا به متن، اگر سرویس مدل فعال از Whisper پشتیبانی کند."""
+    base = normalize_base_url(model["base_url"])
+    if "groq" in base:
+        whisper_model = "whisper-large-v3-turbo"
+    elif "openai" in base:
+        whisper_model = "whisper-1"
+    else:
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=AI_TIMEOUT, trust_env=False) as client:
+            resp = await client.post(
+                f"{base}/audio/transcriptions",
+                headers={"Authorization": f"Bearer {model['api_key']}"},
+                data={"model": whisper_model},
+                files={"file": (filename, data)},
+            )
+        if resp.status_code == 200:
+            return (resp.json().get("text") or "").strip() or None
+    except (httpx.HTTPError, ValueError):
+        pass
+    return None
+
+
+# ============================================================
+# استخراج و تست خودکار کد
+# ============================================================
+CODE_BLOCK_RE = re.compile(r"```([\w#+.-]*)\s*\n(.*?)```", re.DOTALL)
+
+LANG_FILES = {
+    "python": "main.py", "py": "main.py",
+    "javascript": "index.js", "js": "index.js",
+    "typescript": "index.ts", "ts": "index.ts",
+    "html": "index.html", "css": "style.css",
+    "bash": "script.sh", "sh": "script.sh", "shell": "script.sh",
+    "json": "data.json", "sql": "query.sql",
+    "java": "Main.java", "c": "main.c", "cpp": "main.cpp", "c++": "main.cpp",
+    "php": "index.php", "go": "main.go", "rust": "main.rs",
+    "yaml": "config.yaml", "yml": "config.yaml", "xml": "data.xml",
+    "markdown": "README.md", "md": "README.md",
+}
+
+# کدهایی که نباید روی هاست اجرا شوند (فقط سینتکسشان چک می‌شود)
+NO_RUN_PATTERNS = [
+    (r"\binput\s*\(", "از کاربر ورودی می‌گیرد"),
+    (r"run_polling|start_polling|infinity_polling|run_forever|app\.run|uvicorn\.run",
+     "ربات/سرور است و دائم اجرا می‌ماند"),
+    (r"while\s+True\s*:", "حلقه بی‌نهایت دارد"),
+    (r"\b(requests|httpx|aiohttp|urllib|socket|websocket)\b", "به اینترنت وصل می‌شود"),
+    (r"\b(telegram|aiogram|discord|telebot|pyrogram)\b", "کد ربات است"),
+    (r"\b(os|sys|subprocess|shutil|pathlib)\b", "به فایل‌ها/سیستم دسترسی دارد"),
+    (r"\b(open|eval|exec|__import__)\s*\(", "عملیات فایل یا اجرای پویا دارد"),
+    (r"\b(flask|fastapi|django)\b", "وب‌سرور است"),
+    (r"setInterval|createServer|\.listen\s*\(", "سرور/تایمر دائمی دارد"),
+    (r"require\s*\(\s*['\"](fs|http|https|net|child_process)['\"]",
+     "به فایل/شبکه دسترسی دارد"),
+]
+
+
+def extract_code_blocks(text: str) -> list[tuple[str, str]]:
+    blocks = []
+    for lang, code in CODE_BLOCK_RE.findall(text or ""):
+        code = code.strip("\n")
+        if code.strip():
+            blocks.append(((lang or "text").lower(), code))
+    return blocks
+
+
+def _limit_resources() -> None:  # فقط روی لینوکس (هاست) اجرا می‌شود
+    try:
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_CPU, (5, 5))
+        resource.setrlimit(resource.RLIMIT_AS, (256 * 1024 * 1024, 256 * 1024 * 1024))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (1024 * 1024, 1024 * 1024))
+        resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
+    except Exception:
+        pass
+
+
+def _run_sandboxed(cmd: list[str], code: str, suffix: str) -> tuple[bool, str]:
+    """اجرای محدود و زمان‌دار کد در پوشه موقت، بدون متغیرهای محیطی ربات."""
+    with tempfile.TemporaryDirectory(prefix="logix_test_") as tmp:
+        script = Path(tmp) / f"test_code{suffix}"
+        script.write_text(code, encoding="utf-8")
+        env = {"PATH": os.getenv("PATH", "/usr/local/bin:/usr/bin:/bin"),
+               "PYTHONDONTWRITEBYTECODE": "1", "HOME": tmp}
+        try:
+            proc = subprocess.run(
+                cmd + [str(script)],
+                cwd=tmp, env=env, capture_output=True, text=True,
+                timeout=CODE_TIMEOUT,
+                preexec_fn=_limit_resources if os.name == "posix" else None,
+            )
+        except subprocess.TimeoutExpired:
+            return False, f"اجرا بیش از {CODE_TIMEOUT} ثانیه طول کشید و متوقف شد (احتمال حلقه بی‌نهایت)."
+        out = (proc.stdout or "").strip()
+        err = (proc.stderr or "").strip()
+        if proc.returncode == 0:
+            detail = f"\nخروجی برنامه:\n{out[:1500]}" if out else " (بدون خروجی)"
+            return True, f"اجرا موفق بود.{detail}"
+        return False, f"هنگام اجرا خطا داد:\n{(err or out)[-2000:]}"
+
+
+def test_code(lang: str, code: str) -> dict:
+    """
+    تست یک بلوک کد.
+    خروجی: {ok: bool, executed: bool, report: str}
+    """
+    lang = (lang or "text").lower()
+    no_run_reason = next(
+        (reason for pattern, reason in NO_RUN_PATTERNS if re.search(pattern, code)), None
+    )
+
+    if lang in ("python", "py"):
+        try:
+            tree = ast.parse(code)
+            compile(tree, "<code>", "exec")
+        except SyntaxError as exc:
+            return {"ok": False, "executed": False,
+                    "report": f"❌ خطای سینتکس پایتون در خط {exc.lineno}: {exc.msg}"}
+        warnings = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+                    and node.func.id in ("eval", "exec"):
+                warnings.append(f"استفاده از {node.func.id}() در خط {node.lineno} خطرناک است")
+        warn_text = ("\n⚠️ " + "؛ ".join(warnings)) if warnings else ""
+        if no_run_reason:
+            return {"ok": True, "executed": False,
+                    "report": f"✅ سینتکس پایتون سالم است. اجرا نشد چون {no_run_reason}.{warn_text}"}
+        ok, detail = _run_sandboxed([sys.executable, "-I"], code, ".py")
+        icon = "✅" if ok else "❌"
+        return {"ok": ok, "executed": True,
+                "report": f"✅ سینتکس پایتون سالم است.\n{icon} {detail}{warn_text}"}
+
+    if lang in ("javascript", "js"):
+        node = shutil.which("node")
+        if not node:
+            return {"ok": True, "executed": False,
+                    "report": "ℹ️ روی این هاست Node.js نیست؛ کد جاوااسکریپت اجرا نشد."}
+        with tempfile.TemporaryDirectory(prefix="logix_test_") as tmp:
+            script = Path(tmp) / "test_code.js"
+            script.write_text(code, encoding="utf-8")
+            check = subprocess.run([node, "--check", str(script)],
+                                   capture_output=True, text=True, timeout=CODE_TIMEOUT)
+        if check.returncode != 0:
+            return {"ok": False, "executed": False,
+                    "report": f"❌ خطای سینتکس جاوااسکریپت:\n{check.stderr.strip()[-1500:]}"}
+        if no_run_reason:
+            return {"ok": True, "executed": False,
+                    "report": f"✅ سینتکس جاوااسکریپت سالم است. اجرا نشد چون {no_run_reason}."}
+        ok, detail = _run_sandboxed([node], code, ".js")
+        icon = "✅" if ok else "❌"
+        return {"ok": ok, "executed": True,
+                "report": f"✅ سینتکس جاوااسکریپت سالم است.\n{icon} {detail}"}
+
+    if lang in ("bash", "sh", "shell"):
+        bash = shutil.which("bash")
+        if not bash:
+            return {"ok": True, "executed": False, "report": "ℹ️ اسکریپت شل تست نشد."}
+        with tempfile.TemporaryDirectory(prefix="logix_test_") as tmp:
+            script = Path(tmp) / "test_code.sh"
+            script.write_text(code, encoding="utf-8")
+            check = subprocess.run([bash, "-n", str(script)],
+                                   capture_output=True, text=True, timeout=CODE_TIMEOUT)
+        if check.returncode != 0:
+            return {"ok": False, "executed": False,
+                    "report": f"❌ خطای سینتکس شل:\n{check.stderr.strip()[-1500:]}"}
+        return {"ok": True, "executed": False,
+                "report": "✅ سینتکس شل سالم است. برای امنیت روی هاست اجرا نشد."}
+
+    if lang == "json":
+        try:
+            json.loads(code)
+            return {"ok": True, "executed": False, "report": "✅ JSON معتبر است."}
+        except json.JSONDecodeError as exc:
+            return {"ok": False, "executed": False,
+                    "report": f"❌ JSON نامعتبر است: {exc.msg} (خط {exc.lineno})"}
+
+    if lang == "sql":
+        try:
+            conn = sqlite3.connect(":memory:")
+            conn.executescript(code)
+            conn.close()
+            return {"ok": True, "executed": True,
+                    "report": "✅ SQL روی دیتابیس آزمایشی بدون خطا اجرا شد."}
+        except sqlite3.Error as exc:
+            return {"ok": False, "executed": True,
+                    "report": f"❌ خطای SQL: {exc}"}
+
+    return {"ok": True, "executed": False,
+            "report": f"ℹ️ برای زبان {lang} تست خودکار روی این هاست ممکن نیست؛ کد بررسی ظاهری شد."}
+
+
+def test_all_blocks(blocks: list[tuple[str, str]]) -> tuple[bool, str]:
+    if not blocks:
+        return True, ""
+    lines = ["🧪 گزارش تست خودکار کد:"]
+    all_ok = True
+    for i, (lang, code) in enumerate(blocks, 1):
+        result = test_code(lang, code)
+        all_ok = all_ok and result["ok"]
+        filename = LANG_FILES.get(lang, "code.txt")
+        lines.append(f"\n📄 فایل {i} ({filename}):\n{result['report']}")
+    return all_ok, "\n".join(lines)
+
+
+# ============================================================
+# خواندن همه فرمت‌های فایل
+# ============================================================
+TEXT_EXTENSIONS = {
+    ".py", ".js", ".ts", ".jsx", ".tsx", ".html", ".htm", ".css", ".scss",
+    ".json", ".xml", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".env",
+    ".txt", ".md", ".csv", ".tsv", ".log", ".sh", ".bat", ".ps1",
+    ".java", ".c", ".h", ".cpp", ".hpp", ".cs", ".php", ".go", ".rs",
+    ".rb", ".swift", ".kt", ".sql", ".vue", ".svelte", ".dockerfile",
+    ".gitignore", ".properties", ".gradle", ".lua", ".pl", ".r",
+}
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+
+
+def decode_text(data: bytes) -> str:
+    for encoding in ("utf-8-sig", "utf-16", "cp1256", "latin-1"):
+        try:
+            return data.decode(encoding)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def extract_pdf(data: bytes) -> str:
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        return "[کتابخانه خواندن PDF نصب نیست]"
+    reader = PdfReader(io.BytesIO(data))
+    pages = []
+    for i, page in enumerate(reader.pages[:30], 1):
+        pages.append(f"--- صفحه {i} ---\n{page.extract_text() or ''}")
+    return "\n".join(pages)
+
+
+def extract_docx(data: bytes) -> str:
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        xml_bytes = zf.read("word/document.xml")
+    root = ElementTree.fromstring(xml_bytes)
+    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    paragraphs = []
+    for para in root.iter(f"{{{ns['w']}}}p"):
+        text = "".join(node.text or "" for node in para.iter(f"{{{ns['w']}}}t"))
+        if text.strip():
+            paragraphs.append(text)
+    return "\n".join(paragraphs)
+
+
+def extract_xlsx(data: bytes) -> str:
+    texts: list[str] = []
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        names = zf.namelist()
+        if "xl/sharedStrings.xml" in names:
+            root = ElementTree.fromstring(zf.read("xl/sharedStrings.xml"))
+            for node in root.iter():
+                if node.tag.endswith("}t") and node.text:
+                    texts.append(node.text)
+        for name in names:
+            if re.match(r"xl/worksheets/sheet\d+\.xml", name):
+                root = ElementTree.fromstring(zf.read(name))
+                for node in root.iter():
+                    if node.tag.endswith("}v") and node.text:
+                        texts.append(node.text)
+    return "\n".join(texts[:2000])
+
+
+def extract_zip(data: bytes) -> str:
+    parts: list[str] = []
+    total = 0
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        infos = [i for i in zf.infolist() if not i.is_dir()]
+        parts.append("فایل‌های داخل زیپ:\n" + "\n".join(
+            f"- {i.filename} ({i.file_size} بایت)" for i in infos[:100]))
+        for info in infos:
+            ext = Path(info.filename).suffix.lower()
+            if ext in TEXT_EXTENSIONS and info.file_size <= 200_000 and total < MAX_TEXT_CHARS:
+                try:
+                    content = decode_text(zf.read(info.filename))
+                except Exception:
+                    continue
+                total += len(content)
+                parts.append(f"\n===== {info.filename} =====\n{content}")
+            if total >= MAX_TEXT_CHARS:
+                parts.append("\n[بقیه فایل‌ها به دلیل حجم زیاد خوانده نشدند]")
+                break
+    return "\n".join(parts)
+
+
+def extract_strings(data: bytes, limit: int = 300) -> str:
+    found = re.findall(rb"[\x20-\x7e]{5,}", data[:2_000_000])
+    strings = [s.decode("ascii", errors="ignore") for s in found[:limit]]
+    return "\n".join(strings)
+
+
+def extract_file_content(filename: str, data: bytes) -> tuple[str, str]:
+    """
+    خروجی: (نوع محتوا, متن استخراج‌شده)
+    نوع: text | image | binary
+    """
+    ext = Path(filename or "").suffix.lower()
+    mime = mimetypes.guess_type(filename or "")[0] or ""
+    try:
+        if ext in IMAGE_EXTENSIONS or mime.startswith("image/"):
+            return "image", ""
+        if ext == ".pdf":
+            return "text", extract_pdf(data)
+        if ext == ".docx":
+            return "text", extract_docx(data)
+        if ext == ".xlsx":
+            return "text", extract_xlsx(data)
+        if ext in (".zip", ".jar", ".apk"):
+            return "text", extract_zip(data)
+        if ext in TEXT_EXTENSIONS or mime.startswith("text/") or not ext:
+            text = decode_text(data)
+            printable = sum(ch.isprintable() or ch in "\n\r\t" for ch in text[:5000])
+            if text and printable / max(len(text[:5000]), 1) > 0.85:
+                return "text", text
+            return "binary", extract_strings(data)
+        return "binary", extract_strings(data)
+    except Exception as exc:
+        logger.warning("File extract failed for %s: %s", filename, exc)
+        return "binary", extract_strings(data)
+
+
+def guess_code_lang(filename: str) -> str | None:
+    ext = Path(filename or "").suffix.lower()
+    return {
+        ".py": "python", ".js": "javascript", ".ts": "typescript",
+        ".sh": "bash", ".json": "json", ".sql": "sql",
+        ".html": "html", ".css": "css", ".php": "php",
+        ".java": "java", ".c": "c", ".cpp": "cpp", ".go": "go", ".rs": "rust",
+    }.get(ext)
+
+
+def human_size(size: int) -> str:
+    for unit in ("بایت", "کیلوبایت", "مگابایت"):
+        if size < 1024 or unit == "مگابایت":
+            return f"{size:.0f} {unit}" if unit == "بایت" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size} بایت"
+
+
+# ============================================================
+# انیمیشن فکر کردن + دکمه لغو + ارسال پاسخ
+# ============================================================
+SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+
+
+async def animate_thinking(message, state: dict) -> None:
+    """پیام وضعیت را با انیمیشن و زمان سپری‌شده به‌روز می‌کند."""
+    frame = 0
+    last_text = ""
+    while not state.get("done"):
+        elapsed = int(time.time() - state["started"])
+        dots = "." * (frame % 4)
+        text = (
+            f"{SPINNER[frame % len(SPINNER)]} 🧠 LOGIX AI در حال فکر کردن{dots}\n"
+            f"▸ {state.get('phase', 'تحلیل درخواست')}\n"
+            f"⏱ {elapsed} ثانیه"
+        )
+        if text != last_text:
+            try:
+                await message.edit_text(text, reply_markup=cancel_kb())
+                last_text = text
+            except RetryAfter as exc:
+                await asyncio.sleep(min(exc.retry_after, 5))
+            except (BadRequest, TimedOut, NetworkError):
+                pass
+        frame += 1
+        await asyncio.sleep(1.4)
+
+
+def split_text(text: str, limit: int = 3500) -> list[str]:
+    chunks, current = [], ""
+    for paragraph in text.split("\n"):
+        line = paragraph + "\n"
+        while len(line) > limit:
+            chunks.append(line[:limit])
+            line = line[limit:]
+        if len(current) + len(line) > limit:
+            chunks.append(current.rstrip("\n"))
+            current = line
+        else:
+            current += line
+    if current.strip():
+        chunks.append(current.rstrip("\n"))
+    return chunks or [""]
+
+
+async def deliver_answer(chat, answer: str, test_report: str) -> None:
+    """توضیحات را متنی و هر بلوک کد را به صورت فایل ارسال می‌کند."""
+    blocks = extract_code_blocks(answer)
+    explanation = CODE_BLOCK_RE.sub("📄 کد در فایل زیر ارسال شد.", answer).strip()
+    explanation = re.sub(r"\n{3,}", "\n\n", explanation)
+
+    if explanation:
+        for chunk in split_text(explanation):
+            await chat.send_message(chunk)
+
+    used_names: dict[str, int] = {}
+    for lang, code in blocks:
+        filename = LANG_FILES.get(lang, "code.txt")
+        used_names[filename] = used_names.get(filename, 0) + 1
+        if used_names[filename] > 1:
+            stem, dot, ext = filename.rpartition(".")
+            filename = f"{stem}_{used_names[filename]}{dot}{ext}"
+        await chat.send_document(
+            document=io.BytesIO(code.encode("utf-8")),
+            filename=filename,
+            caption=f"💻 {filename} | زبان: {lang}",
+        )
+
+    if test_report:
+        for chunk in split_text(test_report):
+            await chat.send_message(chunk)
+
+    await chat.send_message("✅ انجام شد. درخواست بعدی چیست؟", reply_markup=after_answer_kb())
+
+
+async def process_ai_request(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    user_prompt: str,
+    mode: str,
+    image_data_uri: str | None = None,
+    pre_test_report: str = "",
+) -> None:
+    """خط لوله اصلی: فکر کردن ← پاسخ مدل ← تست کد ← رفع خودکار باگ ← ارسال"""
+    chat = update.effective_chat
+    user_id = update.effective_user.id
+
+    model = active_model()
+    if model is None:
+        text = (
+            "⚠️ هنوز هیچ مدلی به ربات اضافه نشده است.\n\n"
+            "از پنل مدیریت، مدل خودت را با کلید API اضافه کن تا LOGIX AI شروع به کار کند."
+        )
+        if pre_test_report:
+            text = pre_test_report + "\n\n" + text
+        await chat.send_message(
+            text,
+            reply_markup=InlineKeyboardMarkup(
+                [[btn("👑 رفتن به پنل مدیریت", "admin", "success")],
+                 [btn("🏠 منوی اصلی", "menu", "primary")]]
+            ),
+        )
+        return
+
+    if context.user_data.get("active_task") and not context.user_data["active_task"].done():
+        await chat.send_message(
+            "⏳ یک درخواست در حال انجام است؛ صبر کن یا آن را لغو کن.",
+            reply_markup=cancel_kb(),
+        )
+        return
+
+    status = await chat.send_message(
+        "⠋ 🧠 LOGIX AI در حال فکر کردن\n▸ تحلیل درخواست\n⏱ ۰ ثانیه",
+        reply_markup=cancel_kb(),
+    )
+    state = {"started": time.time(), "phase": "تحلیل درخواست", "done": False}
+    animator = asyncio.create_task(animate_thinking(status, state))
+
+    async def work() -> str:
+        history = load_history(user_id)
+        system = SYSTEM_PROMPT + f"\nحالت فعلی: {MODE_TITLES.get(mode, mode)}\n" \
+            + MODE_INSTRUCTIONS.get(mode, "")
+        if pre_test_report:
+            system += f"\n\nنتیجه تست خودکار کد کاربر:\n{pre_test_report}"
+        if image_data_uri:
+            user_content = [
+                {"type": "text", "text": user_prompt},
+                {"type": "image_url", "image_url": {"url": image_data_uri}},
+            ]
+        else:
+            user_content = user_prompt
+        messages = (
+            [{"role": "system", "content": system}]
+            + history
+            + [{"role": "user", "content": user_content}]
+        )
+
+        state["phase"] = f"نوشتن پاسخ با مدل {model['name']}"
+        answer = await call_ai(model, messages)
+
+        # تست خودکار کد و رفع خودکار باگ (حداکثر ۲ بار)
+        for attempt in range(3):
+            blocks = extract_code_blocks(answer)
+            if not blocks:
+                break
+            state["phase"] = "🧪 تست خودکار کد نوشته‌شده"
+            ok, report = await asyncio.to_thread(test_all_blocks, blocks)
+            if ok or attempt == 2:
+                state["test_report"] = report
+                break
+            state["phase"] = f"🔧 باگ پیدا شد؛ در حال اصلاح (تلاش {attempt + 1})"
+            fix_messages = messages + [
+                {"role": "assistant", "content": answer},
+                {"role": "user", "content":
+                    "کدی که نوشتی در تست خودکار خطا داد:\n"
+                    f"{report}\n\n"
+                    "باگ را اصلاح کن و پاسخ کامل را دوباره بده؛ "
+                    "کد اصلاح‌شده حتماً داخل بلوک کد با نام زبان باشد."},
+            ]
+            answer = await call_ai(model, fix_messages)
+        return answer
+
+    task = asyncio.create_task(work())
+    context.user_data["active_task"] = task
+    try:
+        await chat.send_action(ChatAction.TYPING)
+        answer = await task
+    except asyncio.CancelledError:
+        state["done"] = True
+        animator.cancel()
+        await asyncio.gather(animator, return_exceptions=True)
+        try:
+            await status.edit_text("❌ درخواست لغو شد.", reply_markup=back_kb())
+        except TelegramError:
+            pass
+        return
+    except AIError as exc:
+        state["done"] = True
+        animator.cancel()
+        await asyncio.gather(animator, return_exceptions=True)
+        try:
+            await status.edit_text(
+                f"❌ {exc}",
+                reply_markup=InlineKeyboardMarkup(
+                    [[btn("🤖 بررسی مدل‌ها", "models", "primary")],
+                     [btn("🏠 منوی اصلی", "menu", "success")]]
+                ),
+            )
+        except TelegramError:
+            pass
+        return
+    finally:
+        if context.user_data.get("active_task") is task:
+            context.user_data.pop("active_task", None)
+
+    state["done"] = True
+    animator.cancel()
+    await asyncio.gather(animator, return_exceptions=True)
+    try:
+        await status.delete()
+    except TelegramError:
+        pass
+
+    bump_stat("total_requests")
+    save_history(user_id, "user", user_prompt)
+    save_history(user_id, "assistant", answer)
+    await deliver_answer(chat, answer, state.get("test_report", ""))
+
+
+# ============================================================
+# منوها و پنل مدیریت
+# ============================================================
+async def show_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    context.user_data.pop("flow", None)
+    if update.callback_query:
+        await update.callback_query.edit_message_text(
+            welcome_text(), reply_markup=main_menu_kb())
+    else:
+        await update.effective_message.reply_text(
+            welcome_text(), reply_markup=main_menu_kb())
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return await deny(update)
+    await show_menu(update, context)
+
+
+def admin_text() -> str:
+    models = list_models()
+    model = active_model()
+    uptime_min = int((time.time() - START_TIME) // 60)
+    return (
+        "👑 پنل مدیریت LOGIX AI\n"
+        "━━━━━━━━━━━━━━\n"
+        f"🤖 مدل فعال: {model['name'] if model else '—'}\n"
+        f"📦 تعداد مدل‌ها: {len(models)}\n"
+        f"💬 درخواست‌های انجام‌شده: {get_stat('total_requests')}\n"
+        f"⏱ مدت روشن بودن ربات: {uptime_min} دقیقه\n\n"
+        "از دکمه‌های زیر مدل‌های خودت را اضافه، تست یا حذف کن 👇"
+    )
+
+
+def admin_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [btn("➕ افزودن مدل جدید", "model:add", "success"),
+             btn("📋 لیست مدل‌ها", "models", "primary")],
+            [btn("🧪 تست مدل فعال", "model:test_active", "primary"),
+             btn("🗑 حذف مدل", "model:delete_list", "danger")],
+            [btn("🏠 منوی اصلی", "menu", "primary")],
+        ]
+    )
+
+
+def models_kb(action: str = "view") -> InlineKeyboardMarkup:
+    rows = []
+    for model in list_models():
+        mark = "✅ " if model["is_active"] else "▫️ "
+        style = "success" if model["is_active"] else "primary"
+        if action == "delete":
+            rows.append([btn(f"🗑 {model['name']}", f"model:delete:{model['id']}", "danger")])
+        else:
+            rows.append([btn(f"{mark}{model['name']} | {model['model_id']}",
+                             f"model:view:{model['id']}", style)])
+    rows.append([btn("➕ افزودن مدل جدید", "model:add", "success")])
+    rows.append([btn("👑 پنل مدیریت", "admin", "primary"),
+                 btn("🏠 منوی اصلی", "menu", "primary")])
+    return InlineKeyboardMarkup(rows)
+
+
+def model_detail_text(model) -> str:
+    return (
+        f"🤖 {model['name']}\n"
+        "━━━━━━━━━━━━━━\n"
+        f"🏢 سرویس: {model['provider']}\n"
+        f"🧩 نام مدل: {model['model_id']}\n"
+        f"🌐 آدرس API:\n{model['base_url']}\n"
+        f"🔑 کلید API: {mask_key(model['api_key'])}\n"
+        f"📅 تاریخ افزودن: {model['created_at']}\n"
+        f"وضعیت: {'✅ مدل فعال' if model['is_active'] else '▫️ غیرفعال'}"
+    )
+
+
+def model_detail_kb(model_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [btn("🧪 تست این مدل", f"model:test:{model_id}", "primary"),
+             btn("✅ فعال‌کردن", f"model:activate:{model_id}", "success")],
+            [btn("🗑 حذف مدل", f"model:delete:{model_id}", "danger"),
+             btn("📋 همه مدل‌ها", "models", "primary")],
+            [btn("🏠 منوی اصلی", "menu", "primary")],
+        ]
+    )
+
+
+async def start_add_model(query, context: ContextTypes.DEFAULT_TYPE) -> None:
+    rows, row = [], []
+    for key, (name, _url) in PROVIDERS.items():
+        row.append(btn(name, f"provider:{key}",
+                       "success" if key == "custom" else "primary"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([btn("❌ انصراف", "admin", "danger")])
+    context.user_data["flow"] = {"step": "provider"}
+    await query.edit_message_text(
+        "➕ افزودن مدل جدید\n"
+        "━━━━━━━━━━━━━━\n"
+        "مدل را از کدام سایت گرفته‌ای؟\n"
+        "اگر سایتت در لیست نیست، «سایت دیگر» را بزن و آدرس API را خودت وارد کن.",
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+
+async def finish_add_model(update: Update, context: ContextTypes.DEFAULT_TYPE,
+                           save_anyway: bool = False) -> None:
+    flow = context.user_data.get("flow", {})
+    pending = flow.get("pending", {})
+    chat = update.effective_chat
+    status = await chat.send_message("🧪 در حال تست مدل جدید...")
+    model_dict = {
+        "name": pending["name"], "provider": pending["provider"],
+        "base_url": pending["base_url"], "api_key": pending["api_key"],
+        "model_id": pending["model_id"],
+    }
+    ok, report = await test_model_connection(model_dict)
+    if not ok and not save_anyway:
+        flow["step"] = "confirm_save"
+        try:
+            await status.edit_text(
+                report + "\n\nبا این حال مدل ذخیره شود؟",
+                reply_markup=InlineKeyboardMarkup(
+                    [[btn("🔁 تست دوباره", "model:retest_pending", "primary"),
+                      btn("💾 ذخیره بدون تست", "model:save_pending", "success")],
+                     [btn("❌ انصراف", "admin", "danger")]]
+                ),
+            )
+        except TelegramError:
+            pass
+        return
+    model_id = add_model(**model_dict)
+    context.user_data.pop("flow", None)
+    model = get_model(model_id)
+    text = (
+        f"🎉 مدل «{model['name']}» اضافه شد.\n\n{report}\n\n"
+        + ("این مدل الان فعال است و آماده کدنویسی است ✅"
+           if model["is_active"] else "برای استفاده، آن را فعال کن 👇")
+    )
+    try:
+        await status.edit_text(text, reply_markup=model_detail_kb(model_id))
+    except TelegramError:
+        await chat.send_message(text, reply_markup=model_detail_kb(model_id))
+
+
+HELP_TEXT = (
+    "ℹ️ راهنمای LOGIX AI\n"
+    "━━━━━━━━━━━━━━\n"
+    "💻 نوشتن کد: بگو چه برنامه یا رباتی می‌خواهی؛ کد کامل را می‌نویسم، "
+    "تست می‌کنم و به صورت فایل می‌فرستم.\n\n"
+    "🐞 تست و رفع باگ: کدت را بفرست (متن یا فایل)؛ اول خودم تستش می‌کنم، "
+    "بعد باگ‌هایش را پیدا و نسخه اصلاح‌شده می‌دهم.\n\n"
+    "💬 چت کدنویسی: هر سؤال برنامه‌نویسی داری بپرس.\n\n"
+    "📎 ارسال فایل: همه فرمت‌ها پشتیبانی می‌شوند؛ کد، زیپ، PDF، ورد، اکسل، "
+    "عکس و هر فایل دیگری.\n\n"
+    "👑 پنل مدیریت: مدل‌های هوش مصنوعی خودت را با کلید API از سایت‌های مختلف "
+    "اضافه، تست، فعال یا حذف کن.\n\n"
+    "❌ هنگام فکر کردن ربات، با دکمه قرمز می‌توانی درخواست را لغو کنی."
+)
+
+
+async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return await deny(update)
+    query = update.callback_query
+    data = query.data or ""
+    await query.answer()
+
+    try:
+        if data == "menu":
+            await show_menu(update, context)
+
+        elif data.startswith("mode:"):
+            mode = data.split(":", 1)[1]
+            context.user_data["mode"] = mode
+            context.user_data.pop("flow", None)
+            prompts = {
+                "write": "💻 چه کدی برایت بنویسم؟\n\n"
+                         "به زبان ساده بگو برنامه یا رباتت قرار است چه کاری انجام دهد.\n"
+                         "مثال: «یک ربات تلگرامی پایتون بساز که هر روز قیمت دلار را بفرستد»",
+                "debug": "🐞 کدت را بفرست تا تست و اصلاحش کنم.\n\n"
+                         "می‌توانی کد را همین‌جا پیست کنی یا فایلش را ارسال کنی.",
+                "chat": "💬 سؤال کدنویسی‌ات را بپرس.",
+                "file": "📎 فایلت را بفرست؛ هر فرمتی باشد قبول است.\n\n"
+                        "اگر توضیحی داری، زیر فایل (کپشن) بنویس.",
+            }
+            await query.edit_message_text(
+                prompts.get(mode, prompts["chat"]),
+                reply_markup=InlineKeyboardMarkup(
+                    [[btn("🏠 منوی اصلی", "menu", "primary")]]),
+            )
+
+        elif data == "admin":
+            context.user_data.pop("flow", None)
+            await query.edit_message_text(admin_text(), reply_markup=admin_kb())
+
+        elif data == "models":
+            context.user_data.pop("flow", None)
+            models = list_models()
+            text = (
+                "🤖 مدل‌های من\n━━━━━━━━━━━━━━\n"
+                + ("\n".join(
+                    f"{'✅' if m['is_active'] else '▫️'} {m['name']} | {m['model_id']}"
+                    for m in models)
+                   if models else "هنوز مدلی اضافه نشده است.")
+                + "\n\nروی هر مدل بزن تا تست، فعال یا حذفش کنی 👇"
+            )
+            await query.edit_message_text(text, reply_markup=models_kb())
+
+        elif data == "model:add":
+            await start_add_model(query, context)
+
+        elif data.startswith("provider:"):
+            key = data.split(":", 1)[1]
+            name, url = PROVIDERS.get(key, PROVIDERS["custom"])
+            flow = {"step": "name", "provider_key": key,
+                    "provider": name, "base_url": url}
+            context.user_data["flow"] = flow
+            await query.edit_message_text(
+                f"➕ افزودن مدل از {name}\n━━━━━━━━━━━━━━\n"
+                "۱) یک اسم برای این مدل بنویس و بفرست.\n"
+                "مثال: مدل اصلی من",
+                reply_markup=InlineKeyboardMarkup(
+                    [[btn("❌ انصراف", "admin", "danger")]]),
+            )
+
+        elif data == "model:retest_pending":
+            await finish_add_model(update, context)
+
+        elif data == "model:save_pending":
+            await finish_add_model(update, context, save_anyway=True)
+
+        elif data == "model:test_active":
+            model = active_model()
+            if not model:
+                await query.edit_message_text(
+                    "⚠️ هنوز مدلی اضافه نشده است.", reply_markup=admin_kb())
+            else:
+                await query.edit_message_text(f"🧪 در حال تست مدل «{model['name']}»...")
+                ok, report = await test_model_connection(model)
+                await query.edit_message_text(
+                    f"🤖 {model['name']} | {model['model_id']}\n\n{report}",
+                    reply_markup=model_detail_kb(model["id"]),
+                )
+
+        elif data == "model:delete_list":
+            if not list_models():
+                await query.edit_message_text(
+                    "⚠️ مدلی برای حذف وجود ندارد.", reply_markup=admin_kb())
+            else:
+                await query.edit_message_text(
+                    "🗑 کدام مدل حذف شود؟", reply_markup=models_kb(action="delete"))
+
+        elif data.startswith("model:view:"):
+            model = get_model(int(data.rsplit(":", 1)[1]))
+            if model:
+                await query.edit_message_text(
+                    model_detail_text(model), reply_markup=model_detail_kb(model["id"]))
+            else:
+                await query.edit_message_text("⚠️ این مدل پیدا نشد.", reply_markup=models_kb())
+
+        elif data.startswith("model:test:"):
+            model = get_model(int(data.rsplit(":", 1)[1]))
+            if not model:
+                await query.edit_message_text("⚠️ این مدل پیدا نشد.", reply_markup=models_kb())
+            else:
+                await query.edit_message_text(f"🧪 در حال تست مدل «{model['name']}»...")
+                _ok, report = await test_model_connection(model)
+                await query.edit_message_text(
+                    f"🤖 {model['name']} | {model['model_id']}\n\n{report}",
+                    reply_markup=model_detail_kb(model["id"]),
+                )
+
+        elif data.startswith("model:activate:"):
+            model_id = int(data.rsplit(":", 1)[1])
+            activate_model(model_id)
+            model = get_model(model_id)
+            await query.edit_message_text(
+                f"✅ مدل «{model['name']}» فعال شد و از این به بعد پاسخ‌ها با همین مدل است.",
+                reply_markup=model_detail_kb(model_id),
+            )
+
+        elif data.startswith("model:delete_confirm:"):
+            model_id = int(data.rsplit(":", 1)[1])
+            model = get_model(model_id)
+            name = model["name"] if model else ""
+            delete_model(model_id)
+            await query.edit_message_text(
+                f"🗑 مدل «{name}» حذف شد.",
+                reply_markup=models_kb() if list_models() else admin_kb(),
+            )
+
+        elif data.startswith("model:delete:"):
+            model_id = int(data.rsplit(":", 1)[1])
+            model = get_model(model_id)
+            if not model:
+                await query.edit_message_text("⚠️ این مدل پیدا نشد.", reply_markup=models_kb())
+            else:
+                await query.edit_message_text(
+                    f"⚠️ مطمئنی مدل «{model['name']}» حذف شود؟\n"
+                    "کلید API آن هم از ربات پاک می‌شود.",
+                    reply_markup=InlineKeyboardMarkup(
+                        [[btn("🗑 بله، حذف کن", f"model:delete_confirm:{model_id}", "danger"),
+                          btn("↩️ نه، برگرد", f"model:view:{model_id}", "success")]]
+                    ),
+                )
+
+        elif data == "clear":
+            clear_history(update.effective_user.id)
+            await query.edit_message_text(
+                "🧹 حافظه گفتگو پاک شد؛ از نو شروع می‌کنیم.",
+                reply_markup=back_kb(),
+            )
+
+        elif data == "help":
+            await query.edit_message_text(HELP_TEXT, reply_markup=back_kb())
+
+        elif data == "cancel":
+            task = context.user_data.get("active_task")
+            if task and not task.done():
+                task.cancel()
+            else:
+                context.user_data.pop("flow", None)
+                await query.edit_message_text("❌ درخواست لغو شد.", reply_markup=back_kb())
+
+    except BadRequest as exc:
+        if "not modified" not in str(exc).lower():
+            logger.warning("Callback edit failed: %s", exc)
+
+
+# ============================================================
+# دریافت متن (مراحل افزودن مدل + درخواست کدنویسی)
+# ============================================================
+async def handle_flow_text(update: Update, context: ContextTypes.DEFAULT_TYPE,
+                           text: str) -> bool:
+    """اگر کاربر وسط مراحل افزودن مدل است، متن را همان‌جا مصرف می‌کند."""
+    flow = context.user_data.get("flow")
+    if not flow:
+        return False
+    step = flow.get("step")
+    chat = update.effective_chat
+    cancel_row = InlineKeyboardMarkup([[btn("❌ انصراف", "admin", "danger")]])
+
+    if step == "name":
+        flow["name"] = text[:60]
+        if flow.get("provider_key") == "custom":
+            flow["step"] = "base_url"
+            await chat.send_message(
+                "۲) آدرس API سایت را بفرست (Base URL).\n"
+                "مثال: https://api.example.com/v1",
+                reply_markup=cancel_row,
+            )
+        else:
+            flow["step"] = "api_key"
+            await chat.send_message(
+                "۲) کلید API خودت را بفرست.\n"
+                "🔒 پیام حاوی کلید بلافاصله از چت پاک می‌شود و کلید فقط داخل ربات می‌ماند.",
+                reply_markup=cancel_row,
+            )
+        return True
+
+    if step == "base_url":
+        url = normalize_base_url(text)
+        if not url.startswith(("http://", "https://")):
+            await chat.send_message(
+                "⚠️ آدرس باید با https:// شروع شود. دوباره بفرست:",
+                reply_markup=cancel_row,
+            )
+            return True
+        flow["base_url"] = url
+        flow["step"] = "api_key"
+        await chat.send_message(
+            "۳) کلید API خودت را بفرست.\n"
+            "🔒 پیام حاوی کلید بلافاصله از چت پاک می‌شود.",
+            reply_markup=cancel_row,
+        )
+        return True
+
+    if step == "api_key":
+        flow["api_key"] = text.strip()
+        try:
+            await update.effective_message.delete()
+        except TelegramError:
+            pass
+        flow["step"] = "model_id"
+        await chat.send_message(
+            "🔑 کلید API دریافت و پیامش پاک شد.\n\n"
+            "حالا نام دقیق مدل را بفرست (همان اسمی که سایت داده).\n"
+            "مثال: gpt-4o-mini یا llama-3.3-70b-versatile",
+            reply_markup=cancel_row,
+        )
+        return True
+
+    if step == "model_id":
+        flow["pending"] = {
+            "name": flow["name"],
+            "provider": flow["provider"],
+            "base_url": normalize_base_url(flow["base_url"]),
+            "api_key": flow["api_key"],
+            "model_id": text.strip(),
+        }
+        flow["step"] = "testing"
+        await finish_add_model(update, context)
+        return True
+
+    # مراحل testing / confirm_save با دکمه ادامه پیدا می‌کنند.
+    await chat.send_message("⏳ لطفاً از دکمه‌های پیام قبلی استفاده کن.")
+    return True
+
+
+async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return await deny(update)
+    text = (update.effective_message.text or "").strip()
+    if not text:
+        return
+    if await handle_flow_text(update, context, text):
+        return
+
+    mode = context.user_data.get("mode", "write")
+    pre_test = ""
+    # اگر کاربر کد فرستاده، قبل از ارسال به مدل خودمان تستش می‌کنیم.
+    blocks = extract_code_blocks(text)
+    looks_like_code = bool(blocks) or bool(
+        re.search(r"^\s*(def |class |import |from \w+ import|function |const |let |var )",
+                  text, re.MULTILINE)
+    )
+    if mode == "debug" or looks_like_code:
+        if blocks:
+            _ok, pre_test = await asyncio.to_thread(test_all_blocks, blocks)
+        else:
+            lang = "python" if re.search(r"^\s*(def |class |import |from )", text,
+                                         re.MULTILINE) else "text"
+            result = await asyncio.to_thread(test_code, lang, text)
+            pre_test = "🧪 گزارش تست خودکار کد تو:\n" + result["report"]
+        if mode != "debug" and looks_like_code:
+            mode = "debug"
+
+    await process_ai_request(update, context, text, mode, pre_test_report=pre_test)
+
+
+# ============================================================
+# دریافت فایل با هر فرمتی
+# ============================================================
+async def on_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return await deny(update)
+    message = update.effective_message
+    chat = update.effective_chat
+
+    filename, file_id, file_size = "file", None, 0
+    if message.document:
+        filename = message.document.file_name or "file"
+        file_id, file_size = message.document.file_id, message.document.file_size or 0
+    elif message.photo:
+        photo = message.photo[-1]
+        filename, file_id, file_size = "photo.jpg", photo.file_id, photo.file_size or 0
+    elif message.audio:
+        filename = message.audio.file_name or "audio.mp3"
+        file_id, file_size = message.audio.file_id, message.audio.file_size or 0
+    elif message.voice:
+        filename, file_id, file_size = "voice.ogg", message.voice.file_id, message.voice.file_size or 0
+    elif message.video:
+        filename = message.video.file_name or "video.mp4"
+        file_id, file_size = message.video.file_id, message.video.file_size or 0
+    elif message.animation:
+        filename = message.animation.file_name or "animation.gif"
+        file_id, file_size = message.animation.file_id, message.animation.file_size or 0
+    elif message.sticker:
+        filename = "sticker.webp"
+        file_id, file_size = message.sticker.file_id, message.sticker.file_size or 0
+
+    if not file_id:
+        await message.reply_text("⚠️ این نوع پیام پشتیبانی نمی‌شود؛ فایل را به صورت سند بفرست.")
+        return
+    if file_size > MAX_FILE_SIZE:
+        await message.reply_text(
+            f"⚠️ حجم فایل {human_size(file_size)} است و ربات‌های تلگرام حداکثر "
+            "۲۰ مگابایت را دانلود می‌کنند. فایل کوچک‌تری بفرست."
+        )
+        return
+
+    caption = (message.caption or "").strip()
+    status = await chat.send_message(f"📎 فایل «{filename}» دریافت شد؛ در حال خواندن...")
+    try:
+        tg_file = await context.bot.get_file(file_id)
+        data = bytes(await tg_file.download_as_bytearray())
+    except TelegramError as exc:
+        await status.edit_text(f"❌ دانلود فایل ناموفق بود: {exc}")
+        return
+
+    kind, extracted = await asyncio.to_thread(extract_file_content, filename, data)
+    # فایل صوتی/ویس: اگر مدل فعال Whisper داشته باشد، متن صدا استخراج می‌شود.
+    if Path(filename).suffix.lower() in (".ogg", ".oga", ".mp3", ".wav", ".m4a", ".flac"):
+        model = active_model()
+        if model:
+            transcript = await transcribe_audio(model, filename, data)
+            if transcript:
+                kind, extracted = "text", f"متن تبدیل‌شده از صدا:\n{transcript}"
+    try:
+        await status.delete()
+    except TelegramError:
+        pass
+
+    mode = context.user_data.get("mode", "file")
+    if mode not in ("debug", "file", "write", "chat"):
+        mode = "file"
+
+    if kind == "image":
+        mime = mimetypes.guess_type(filename)[0] or "image/jpeg"
+        data_uri = f"data:{mime};base64," + base64.b64encode(data).decode()
+        prompt = caption or (
+            "این عکس را دقیق بررسی کن. اگر داخلش کد، خطا یا متن هست، "
+            "آن را بخوان، باگش را پیدا کن و راه‌حل یا کد اصلاح‌شده بده."
+        )
+        await process_ai_request(update, context, prompt, mode, image_data_uri=data_uri)
+        return
+
+    pre_test = ""
+    lang = guess_code_lang(filename)
+    if lang and extracted.strip():
+        result = await asyncio.to_thread(test_code, lang, extracted)
+        pre_test = f"🧪 گزارش تست خودکار فایل «{filename}»:\n{result['report']}"
+        if mode == "file":
+            mode = "debug"
+
+    content = extracted[:MAX_TEXT_CHARS]
+    truncated = "\n[متن فایل طولانی بود و ادامه‌اش بریده شد]" \
+        if len(extracted) > MAX_TEXT_CHARS else ""
+    sha = hashlib.sha256(data).hexdigest()[:16]
+    instruction = caption or (
+        "این فایل را تحلیل کن؛ اگر کد است باگ‌هایش را پیدا کن و نسخه کامل اصلاح‌شده بده، "
+        "اگر سند است خلاصه و نکات مهمش را بگو."
+    )
+    prompt = (
+        f"{instruction}\n\n"
+        f"مشخصات فایل: نام={filename} | حجم={human_size(len(data))} | "
+        f"نوع محتوا={kind} | SHA256={sha}...\n\n"
+        f"محتوای فایل:\n```\n{content}\n```{truncated}"
+    )
+    await process_ai_request(update, context, prompt, mode, pre_test_report=pre_test)
+
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    logger.exception("Unhandled error", exc_info=context.error)
+
+
+async def post_init(app: Application) -> None:
+    """نام و توضیح ربات را خودکار LOGIX AI می‌کند."""
+    try:
+        await app.bot.set_my_name("LOGIX AI")
+        await app.bot.set_my_short_description("دستیار شخصی کدنویسی عرفان")
+        await app.bot.set_my_description(
+            "LOGIX AI؛ ربات شخصی کدنویسی با تست خودکار کد، رفع باگ و پنل مدیریت مدل‌ها."
+        )
+        await app.bot.set_my_commands([])
+    except TelegramError as exc:
+        logger.warning("Could not set bot profile: %s", exc)
+    logger.info("LOGIX AI is running. Admin ID: %s", ADMIN_ID)
+
+
+def build_app() -> Application:
+    request_kwargs = {"httpx_kwargs": {"trust_env": False}}
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .concurrent_updates(True)
+        .request(HTTPXRequest(read_timeout=30, write_timeout=30,
+                              media_write_timeout=60, **request_kwargs))
+        .get_updates_request(HTTPXRequest(read_timeout=40, **request_kwargs))
+        .post_init(post_init)
+        .build()
+    )
+    async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not is_admin(update):
+            return await deny(update)
+        await update.effective_message.reply_text(admin_text(), reply_markup=admin_kb())
+
+    app.add_handler(CommandHandler(["start", "menu"], start))
+    app.add_handler(CommandHandler("admin", admin_command))
+    app.add_handler(CallbackQueryHandler(on_callback))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_handler(MessageHandler(
+        filters.Document.ALL | filters.PHOTO | filters.AUDIO | filters.VOICE
+        | filters.VIDEO | filters.ANIMATION | filters.Sticker.ALL,
+        on_file,
+    ))
+    app.add_error_handler(on_error)
+    return app
+
+
+def main() -> None:
+    if not BOT_TOKEN or "اینجا" in BOT_TOKEN or ":" not in BOT_TOKEN:
+        print("❌ اول توکن ربات را در خط BOT_TOKEN بالای فایل main.py بگذار.")
+        sys.exit(1)
+    if not ADMIN_ID:
+        print("❌ اول آیدی عددی خودت را در خط ADMIN_ID بالای فایل main.py بگذار.")
+        sys.exit(1)
+    init_db()
+    print("🤖 LOGIX AI در حال روشن شدن است...")
+    build_app().run_polling(drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    main()
