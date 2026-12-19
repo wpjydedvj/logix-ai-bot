@@ -1,18 +1,20 @@
 # ============================================================
-# LOGIX AI — نسخه رمزنگاری‌شده
-# کد اصلی ربات با رمزنگاری Fernet محافظت شده است.
-# فقط دو مقدار زیر را وارد کن (یا در Wispbyte به صورت
-# متغیر محیطی BOT_TOKEN و ADMIN_ID تنظیم کن).
+# LOGIX AI — فایل اصلی ربات (رمزنگاری‌شده)
+# توکن و آیدی در فایل config.py است؛ این فایل را دست نزن.
+# برای هر آپدیت فقط همین فایل main.py جایگزین می‌شود.
 # ============================================================
 import base64
 import os
 import zlib
 
-BOT_TOKEN = "توکن_ربات_را_اینجا_بگذار"
-ADMIN_ID = 0
+try:
+    from config import ADMIN_ID, BOT_TOKEN
+except Exception:
+    BOT_TOKEN = ""
+    ADMIN_ID = 0
 
-if BOT_TOKEN and "اینجا" not in BOT_TOKEN:
-    os.environ.setdefault("BOT_TOKEN", BOT_TOKEN)
+if BOT_TOKEN and "اینجا" not in str(BOT_TOKEN):
+    os.environ.setdefault("BOT_TOKEN", str(BOT_TOKEN))
 if ADMIN_ID:
     os.environ.setdefault("ADMIN_ID", str(ADMIN_ID))
 
