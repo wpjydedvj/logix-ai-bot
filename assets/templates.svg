@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="560" viewBox="0 0 1200 560" role="img" aria-label="LOGIX AI templates">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1026"/>
+      <stop offset="0.55" stop-color="#17204d"/>
+      <stop offset="1" stop-color="#3b1470"/>
+    </linearGradient>
+    <linearGradient id="glow" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#38bdf8"/>
+      <stop offset="0.5" stop-color="#818cf8"/>
+      <stop offset="1" stop-color="#e879f9"/>
+    </linearGradient>
+    <linearGradient id="card" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0.05"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="560" rx="36" fill="url(#bg)"/>
+  <circle cx="1056" cy="67" r="235" fill="#7c3aed" opacity="0.25"/>
+  <circle cx="72" cy="532" r="213" fill="#0284c7" opacity="0.22"/>
+  
+  <text x="600" y="96" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="54" font-weight="800" fill="url(#glow)">🧩 14 Ready Bot Templates</text>
+  <text x="600" y="142" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="26" fill="#cbd5e1">Answer a few button questions, get a complete project</text>
+
+  <rect x="70" y="185" width="138" height="138" rx="30" fill="url(#card)" stroke="#818cf8" stroke-opacity="0.55" stroke-width="2"/>
+  <text x="139" y="257" text-anchor="middle" font-size="52">🛒</text>
+  <text x="139" y="297" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="20" font-weight="700" fill="#f8fafc">Shop</text>
+  <rect x="225" y="185" width="138" height="138" rx="30" fill="url(#card)" stroke="#818cf8" stroke-opacity="0.55" stroke-width="2"/>
+  <text x="294" y="257" text-anchor="middle" font-size="52">👥</text>
+  <text x="294" y="297" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="20" font-weight="700" fill="#f8fafc">Group</text>
+  <rect x="380" y="185" width="138" height="138" rx="30" fill="url(#card)" stroke="#818cf8" stroke-opacity="0.55" stroke-width="2"/>
+  <text x="449" y="257" text-anchor="middle" font-size="52">⬇️</text>
+  <text x="449" y="297" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="20" font-weight="700" fill="#f8fafc">Downloader</text>
+  <rect x="535" y="185" width="138" height="138" rx="30" fill="url(#card)" stroke="#818cf8" stroke-opacity="0.55" stroke-width="2"/>
+  <text x="604" y="257" text-anchor="middle" font-size="52">📢</text>
+  <text x="604" y="297" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="20" font-weight="700" fill="#f8fafc">Channel</text>
+  <rect x="690" y="185" width="138" height="138" rx="30" fill="url(#card)" stroke="#818cf8" stroke-opacity="0.55" stroke-width="2"/>
+  <text x="759" y="257" text-anchor="middle" font-size="52">🎫</text>
+  <text x="759" y="297" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="20" font-weight="700" fill="#f8fafc">Support</text>
+  <rect x="845" y="185" width="138" height="138" rx="30" fill="url(#card)" stroke="#818cf8" stroke-opacity="0.55" stroke-width="2"/>
+  <text x="914" y="257" text-anchor="middle" font-size="52">💱</text>
+  <text x="914" y="297" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="20" font-weight="700" fill="#f8fafc">Prices</text>
+  <rect x="1000" y="185" width="138" height="138" rx="30" fill="url(#card)" stroke="#818cf8" stroke-opacity="0.55" stroke-width="2"/>
+  <text x="1069" y="257" text-anchor="middle" font-size="52">🤖</text>
+  <text x="1069" y="297" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="20" font-weight="700" fill="#f8fafc">AI Chat</text>
+  <rect x="70" y="350" width="138" height="138" rx="30" fill="url(#card)" stroke="#818cf8" stroke-opacity="0.55" stroke-width="2"/>
+  <text x="139" y="422" text-anchor="middle" font-size="52">🎮</text>
+  <text x="139" y="462" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="20" font-weight="700" fill="#f8fafc">Game</text>
+  <rect x="225" y="350" width="138" height="138" rx="30" fill="url(#card)" stroke="#818cf8" stroke-opacity="0.55" stroke-width="2"/>
+  <text x="294" y="422" text-anchor="middle" font-size="52">📅</text>
+  <text x="294" y="462" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="20" font-weight="700" fill="#f8fafc">Reminder</text>
+  <rect x="380" y="350" width="138" height="138" rx="30" fill="url(#card)" stroke="#818cf8" stroke-opacity="0.55" stroke-width="2"/>
+  <text x="449" y="422" text-anchor="middle" font-size="52">📰</text>
+  <text x="449" y="462" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="20" font-weight="700" fill="#f8fafc">News</text>
+  <rect x="535" y="350" width="138" height="138" rx="30" fill="url(#card)" stroke="#818cf8" stroke-opacity="0.55" stroke-width="2"/>
+  <text x="604" y="422" text-anchor="middle" font-size="52">🎁</text>
+  <text x="604" y="462" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="20" font-weight="700" fill="#f8fafc">Lottery</text>
+  <rect x="690" y="350" width="138" height="138" rx="30" fill="url(#card)" stroke="#818cf8" stroke-opacity="0.55" stroke-width="2"/>
+  <text x="759" y="422" text-anchor="middle" font-size="52">🏫</text>
+  <text x="759" y="462" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="20" font-weight="700" fill="#f8fafc">Course</text>
+  <rect x="845" y="350" width="138" height="138" rx="30" fill="url(#card)" stroke="#818cf8" stroke-opacity="0.55" stroke-width="2"/>
+  <text x="914" y="422" text-anchor="middle" font-size="52">👥</text>
+  <text x="914" y="462" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="20" font-weight="700" fill="#f8fafc">Referral</text>
+  <rect x="1000" y="350" width="138" height="138" rx="30" fill="url(#card)" stroke="#818cf8" stroke-opacity="0.55" stroke-width="2"/>
+  <text x="1069" y="422" text-anchor="middle" font-size="52">🌤️</text>
+  <text x="1069" y="462" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="20" font-weight="700" fill="#f8fafc">Weather</text>
+</svg>

@@ -703,13 +703,22 @@ def make_project_zip(project) -> bytes:
 # ============================================================
 # آمار مصرف مدل‌ها (تعداد درخواست و توکن هر مدل)
 # ============================================================
+def _safe_int(value) -> int:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def parse_usage(data: dict) -> dict:
     usage = (data or {}).get("usage") or {}
-    prompt_tokens = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
-    completion_tokens = int(
-        usage.get("completion_tokens") or usage.get("output_tokens") or 0
+    if not isinstance(usage, dict):
+        usage = {}
+    prompt_tokens = _safe_int(usage.get("prompt_tokens") or usage.get("input_tokens"))
+    completion_tokens = _safe_int(
+        usage.get("completion_tokens") or usage.get("output_tokens")
     )
-    total_tokens = int(usage.get("total_tokens") or 0) or (
+    total_tokens = _safe_int(usage.get("total_tokens")) or (
         prompt_tokens + completion_tokens
     )
     return {
@@ -882,6 +891,7 @@ def normalize_base_url(url: str) -> str:
           100milionseek.top ← https://100milionseek.top/v1
     """
     url = url.strip().rstrip("/")
+    url = url.split("#", 1)[0].split("?", 1)[0].rstrip("/")
     if url and "://" not in url:
         url = "https://" + url
     url = url.removesuffix("/chat/completions")
@@ -902,10 +912,16 @@ def normalize_base_url(url: str) -> str:
 # ============================================================
 def validate_base_url(url: str) -> str | None:
     """اگر آدرس API امن و معتبر نباشد، متن خطا برمی‌گرداند؛ وگرنه None."""
+    if any(c.isspace() for c in (url or "")):
+        return "در آدرس API نباید فاصله باشد."
     parsed = urlparse(url or "")
     host = (parsed.hostname or "").lower()
     if not host:
         return "آدرس API معتبر نیست."
+    try:
+        _port = parsed.port
+    except ValueError:
+        return "پورت آدرس API معتبر نیست."
     is_local = host in ("localhost", "127.0.0.1", "::1")
     if parsed.scheme != "https" and not (is_local and parsed.scheme == "http"):
         return "آدرس API باید با https:// شروع شود تا کلید API امن بماند."
@@ -978,6 +994,145 @@ def friendly_http_error(status: int, body: str) -> str:
     return f"خطای {status}: {hint}" + (f"\nجزئیات سرویس: {detail}" if detail else "")
 
 
+def _content_text(content) -> str:
+    """متن پاسخ را از هر شکلی که سرویس بدهد بیرون می‌کشد."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, dict):
+                parts.append(str(part.get("text") or part.get("content") or ""))
+            elif isinstance(part, str):
+                parts.append(part)
+        return "".join(parts)
+    return ""
+
+
+def extract_answer(data) -> str:
+    """پاسخ مدل را از ساختارهای مختلف سرویس‌ها می‌خواند."""
+    if not isinstance(data, dict):
+        return ""
+    if data.get("error"):
+        err = data["error"]
+        message = err.get("message") if isinstance(err, dict) else str(err)
+        raise AIError(f"خطای سرویس مدل: {message}")
+    choices = data.get("choices") or []
+    if choices and isinstance(choices[0], dict):
+        choice = choices[0]
+        message = choice.get("message") or choice.get("delta") or {}
+        text = _content_text(message.get("content"))
+        if not text.strip():
+            text = _content_text(choice.get("text"))
+        if not text.strip():
+            # بعضی مدل‌های استدلالی پاسخ را در reasoning_content می‌گذارند
+            text = _content_text(message.get("reasoning_content"))
+        return text.strip()
+    # بعضی سرویس‌ها مستقیم فیلدهای دیگری برمی‌گردانند
+    for key in ("output_text", "text", "response", "content"):
+        text = _content_text(data.get(key))
+        if text.strip():
+            return text.strip()
+    return ""
+
+
+def adapt_payload(payload: dict, body: str) -> bool:
+    """اگر سرویس پارامتری را قبول نکرد، درخواست را با شکل سازگار دوباره می‌فرستد.
+
+    خیلی از سایت‌ها مدل سالم دارند ولی مثلاً temperature یا stream_options
+    یا max_tokens را قبول نمی‌کنند؛ به‌جای خطای الکی، همان پارامتر حذف یا
+    تبدیل می‌شود و درخواست دوباره تلاش می‌شود.
+    """
+    text = (body or "").lower()
+    changed = False
+    # پارامتر ناشناخته/پشتیبانی‌نشده را از متن خطا پیدا و حذف کن
+    for match in re.finditer(
+        r"(?:unsupported|unknown|unrecognized|invalid)[^a-z0-9_]{0,20}"
+        r"(?:parameter|field|argument)?[^a-z0-9_]{0,10}['\"]?([a-z_][a-z0-9_]*)",
+        text,
+    ):
+        key = match.group(1)
+        if key in payload and key not in ("model", "messages"):
+            payload.pop(key, None)
+            changed = True
+    if "max_completion_tokens" in text and "max_tokens" in payload:
+        payload["max_completion_tokens"] = payload.pop("max_tokens")
+        changed = True
+    for key in (
+        "temperature",
+        "stream_options",
+        "top_p",
+        "frequency_penalty",
+        "presence_penalty",
+    ):
+        if key in text and key in payload:
+            payload.pop(key, None)
+            changed = True
+    if "stream" in text and payload.get("stream"):
+        payload.pop("stream", None)
+        payload.pop("stream_options", None)
+        changed = True
+    # سقف توکن مدل کمتر از درخواست است؛ کوچک‌ترش کن و دوباره بفرست
+    token_key = (
+        "max_completion_tokens" if "max_completion_tokens" in payload else "max_tokens"
+    )
+    if token_key in payload and any(
+        word in text
+        for word in (
+            "max_tokens",
+            "max_completion_tokens",
+            "too large",
+            "maximum",
+            "context length",
+            "too long",
+        )
+    ):
+        current = _safe_int(payload.get(token_key))
+        smaller = 4096 if current > 4096 else 1024 if current > 1024 else 0
+        if smaller and smaller < current:
+            payload[token_key] = smaller
+            changed = True
+    # بعضی مدل‌ها نقش system یا عکس را قبول نمی‌کنند
+    messages = payload.get("messages") or []
+    if "system" in text and any(m.get("role") == "system" for m in messages):
+        payload["messages"] = [
+            {**m, "role": "user"} if m.get("role") == "system" else m for m in messages
+        ]
+        changed = True
+    if any(word in text for word in ("image_url", "image", "vision", "multimodal")):
+        new_messages = []
+        stripped = False
+        for m in messages:
+            content = m.get("content")
+            if isinstance(content, list):
+                texts = [
+                    part.get("text", "")
+                    for part in content
+                    if isinstance(part, dict) and part.get("type") == "text"
+                ]
+                new_messages.append(
+                    {
+                        **m,
+                        "content": "\n".join(texts) + "\n(عکس برای این مدل ارسال نشد)",
+                    }
+                )
+                stripped = True
+            else:
+                new_messages.append(m)
+        if stripped:
+            payload["messages"] = new_messages
+            changed = True
+    return changed
+
+
+def _retry_wait(resp, attempt: int) -> float:
+    try:
+        wait = float(resp.headers.get("retry-after") or 0)
+    except (TypeError, ValueError):
+        wait = 0
+    return min(max(wait, 2 * (attempt + 1)), 15)
+
+
 async def call_ai(
     model,
     messages: list[dict],
@@ -986,7 +1141,7 @@ async def call_ai(
 ) -> str:
     base_url = normalize_base_url(model["base_url"])
     if error := validate_base_url(base_url):
-        raise AIError(error)
+        raise AIError(error, status=400)
     url = f"{base_url}/chat/completions"
     payload = {
         "model": model["model_id"],
@@ -995,55 +1150,55 @@ async def call_ai(
         "max_tokens": model_max_tokens(model, max_tokens),
     }
     last_error: Exception | None = None
-    for attempt in range(3):
+    for attempt in range(6):
         try:
-            async with httpx.AsyncClient(timeout=AI_TIMEOUT, trust_env=False) as client:
+            async with httpx.AsyncClient(
+                timeout=AI_TIMEOUT, trust_env=False, follow_redirects=True
+            ) as client:
                 resp = await client.post(url, json=payload, headers=ai_headers(model))
-            if resp.status_code >= 500 and attempt == 0:
-                await asyncio.sleep(2)
-                continue
-            if resp.status_code == 400 and attempt < 2:
-                # سازگاری با مدل‌های استدلالی که پارامترهای متفاوتی می‌خواهند
-                body = resp.text.lower()
-                changed = False
-                if "max_completion_tokens" in body and "max_tokens" in payload:
-                    payload["max_completion_tokens"] = payload.pop("max_tokens")
-                    changed = True
-                if "temperature" in body and "temperature" in payload:
-                    payload.pop("temperature")
-                    changed = True
-                if changed:
-                    continue
-            if resp.status_code != 200:
-                raise AIError(
-                    friendly_http_error(resp.status_code, resp.text),
-                    status=resp.status_code,
-                )
-            data = resp.json()
-            choices = data.get("choices") or []
-            if not choices:
-                raise AIError(
-                    "مدل پاسخ خالی برگرداند؛ دوباره تلاش کن یا مدل دیگری انتخاب کن."
-                )
-            content = choices[0].get("message", {}).get("content", "")
-            if isinstance(content, list):  # بعضی مدل‌ها پاسخ را تکه‌تکه می‌دهند
-                content = "".join(
-                    part.get("text", "") for part in content if isinstance(part, dict)
-                )
-            if not str(content).strip():
-                raise AIError(
-                    "مدل پاسخ خالی برگرداند؛ دوباره تلاش کن یا مدل دیگری انتخاب کن."
-                )
-            if usage_out is not None:
-                usage_out.update(parse_usage(data))
-            return str(content).strip()
         except httpx.TimeoutException:
+            if attempt == 0:
+                continue
             raise AIError("پاسخ مدل خیلی طول کشید و زمان تمام شد؛ دوباره تلاش کن.")
+        except httpx.InvalidURL:
+            raise AIError(
+                "آدرس API معتبر نیست؛ از پنل مدیریت آدرس مدل را بررسی کن.", status=400
+            )
         except httpx.HTTPError as exc:
             last_error = exc
-            if attempt == 0:
-                await asyncio.sleep(2)
+            if attempt < 2:
+                await asyncio.sleep(2 * (attempt + 1))
                 continue
+            break
+        if (resp.status_code in (408, 429) or resp.status_code >= 500) and attempt < 3:
+            await asyncio.sleep(_retry_wait(resp, attempt))
+            continue
+        if (
+            resp.status_code in (400, 404, 405, 409, 422, 501)
+            and attempt < 5
+            and adapt_payload(payload, resp.text)
+        ):
+            continue
+        if resp.status_code != 200:
+            raise AIError(
+                friendly_http_error(resp.status_code, resp.text),
+                status=resp.status_code,
+            )
+        try:
+            data = resp.json()
+        except ValueError:
+            plain = resp.text.strip()
+            if plain and not plain.lower().startswith(("<!doctype", "<html")):
+                return plain
+            raise AIError("پاسخ سرویس مدل خوانا نبود؛ دوباره تلاش کن.")
+        answer = extract_answer(data)
+        if not answer:
+            raise AIError(
+                "مدل پاسخ خالی برگرداند؛ دوباره تلاش کن یا مدل دیگری انتخاب کن."
+            )
+        if usage_out is not None:
+            usage_out.update(parse_usage(data))
+        return answer
     raise AIError(f"اتصال به سرویس مدل برقرار نشد: {last_error}")
 
 
@@ -1059,20 +1214,20 @@ def parse_sse_line(line: str) -> tuple[str, dict | None, bool]:
         data = json.loads(payload)
     except ValueError:
         return "", None, False
+    if not isinstance(data, dict):
+        return "", None, False
     if data.get("error"):
         err = data["error"]
         message = err.get("message") if isinstance(err, dict) else str(err)
         raise AIError(f"خطای مدل هنگام پاسخ زنده: {message}")
     delta = ""
     choices = data.get("choices") or []
-    if choices:
-        content = (choices[0].get("delta") or {}).get("content", "")
-        if isinstance(content, list):
-            delta = "".join(
-                part.get("text", "") for part in content if isinstance(part, dict)
-            )
-        elif content:
-            delta = str(content)
+    if choices and isinstance(choices[0], dict):
+        choice = choices[0]
+        delta_obj = choice.get("delta") or choice.get("message") or {}
+        delta = _content_text(delta_obj.get("content")) or _content_text(
+            choice.get("text")
+        )
     usage = parse_usage(data) if data.get("usage") else None
     return delta, usage, False
 
@@ -1084,7 +1239,7 @@ async def call_ai_stream(
     usage_out: dict | None = None,
     max_tokens: int | None = None,
 ) -> str:
-    """پاسخ زنده (استریم): متن همان‌طور که مدل می‌نویسد تحویل داده می‌شود."""
+    """پاسخ زنده (استریم)؛ اگر سرویس پارامتری را قبول نکرد، سازگار و دوباره تلاش می‌شود."""
     base_url = normalize_base_url(model["base_url"])
     if error := validate_base_url(base_url):
         raise AIError(error, status=400)
@@ -1098,58 +1253,81 @@ async def call_ai_stream(
         "stream_options": {"include_usage": True},
     }
     headers = {**ai_headers(model), "Accept": "text/event-stream"}
-    chunks: list[str] = []
-    try:
-        async with (
-            httpx.AsyncClient(
-                timeout=httpx.Timeout(AI_TIMEOUT, connect=15), trust_env=False
-            ) as client,
-            client.stream("POST", url, json=payload, headers=headers) as resp,
-        ):
-            if resp.status_code != 200:
-                body = (await resp.aread()).decode("utf-8", "replace")
-                raise AIError(
-                    friendly_http_error(resp.status_code, body),
-                    status=resp.status_code,
-                )
-            if "application/json" in resp.headers.get("content-type", ""):
-                # بعضی سرویس‌ها استریم را نادیده می‌گیرند و پاسخ کامل می‌دهند
-                data = json.loads((await resp.aread()).decode("utf-8", "replace"))
-                choices = data.get("choices") or []
-                content = (
-                    choices[0].get("message", {}).get("content", "") if choices else ""
-                )
-                if isinstance(content, list):
-                    content = "".join(
-                        part.get("text", "")
-                        for part in content
-                        if isinstance(part, dict)
+    for attempt in range(4):
+        chunks: list[str] = []
+        try:
+            async with (
+                httpx.AsyncClient(
+                    timeout=httpx.Timeout(AI_TIMEOUT, connect=15),
+                    trust_env=False,
+                    follow_redirects=True,
+                ) as client,
+                client.stream("POST", url, json=payload, headers=headers) as resp,
+            ):
+                if resp.status_code != 200:
+                    body = (await resp.aread()).decode("utf-8", "replace")
+                    if (
+                        resp.status_code in (408, 429) or resp.status_code >= 500
+                    ) and attempt < 2:
+                        await asyncio.sleep(_retry_wait(resp, attempt))
+                        continue
+                    if (
+                        resp.status_code in (400, 404, 405, 409, 422, 501)
+                        and attempt < 3
+                    ) and adapt_payload(payload, body):
+                        continue
+                    raise AIError(
+                        friendly_http_error(resp.status_code, body),
+                        status=resp.status_code,
                     )
-                if usage_out is not None:
-                    usage_out.update(parse_usage(data))
-                if not str(content).strip():
-                    raise AIError("مدل پاسخ خالی برگرداند.")
-                if on_delta:
-                    on_delta(str(content))
-                return str(content).strip()
-            async for line in resp.aiter_lines():
-                delta, usage, done = parse_sse_line(line)
-                if usage and usage_out is not None:
-                    usage_out.update(usage)
-                if delta:
-                    chunks.append(delta)
+                if "application/json" in resp.headers.get("content-type", ""):
+                    # بعضی سرویس‌ها استریم را نادیده می‌گیرند و پاسخ کامل می‌دهند
+                    raw = (await resp.aread()).decode("utf-8", "replace")
+                    try:
+                        data = json.loads(raw)
+                    except ValueError:
+                        if raw.strip():
+                            if on_delta:
+                                on_delta(raw.strip())
+                            return raw.strip()
+                        raise AIError("مدل پاسخ خالی برگرداند.")
+                    answer = extract_answer(data)
+                    if usage_out is not None:
+                        usage_out.update(parse_usage(data))
+                    if not answer:
+                        raise AIError("مدل پاسخ خالی برگرداند.")
                     if on_delta:
-                        on_delta("".join(chunks))
-                if done:
-                    break
-    except httpx.TimeoutException:
-        raise AIError("پاسخ مدل خیلی طول کشید و زمان تمام شد؛ دوباره تلاش کن.")
-    except httpx.HTTPError as exc:
-        raise AIError(f"اتصال به سرویس مدل برقرار نشد: {exc}")
-    answer = "".join(chunks).strip()
-    if not answer:
+                        on_delta(answer)
+                    return answer
+                async for line in resp.aiter_lines():
+                    delta, usage, done = parse_sse_line(line)
+                    if usage and usage_out is not None:
+                        usage_out.update(usage)
+                    if delta:
+                        chunks.append(delta)
+                        if on_delta:
+                            on_delta("".join(chunks))
+                    if done:
+                        break
+        except httpx.TimeoutException:
+            raise AIError("پاسخ مدل خیلی طول کشید و زمان تمام شد؛ دوباره تلاش کن.")
+        except httpx.InvalidURL:
+            raise AIError(
+                "آدرس API معتبر نیست؛ از پنل مدیریت آدرس مدل را بررسی کن.", status=400
+            )
+        except httpx.HTTPError as exc:
+            if attempt < 1 and not chunks:
+                await asyncio.sleep(2)
+                continue
+            raise AIError(f"اتصال به سرویس مدل برقرار نشد: {exc}")
+        answer = "".join(chunks).strip()
+        if answer:
+            return answer
+        # استریم خالی بود؛ یک بار بدون stream_options دوباره تلاش کن
+        if attempt == 0 and payload.pop("stream_options", None) is not None:
+            continue
         raise AIError("مدل پاسخ خالی برگرداند؛ دوباره تلاش کن یا مدل دیگری انتخاب کن.")
-    return answer
+    raise AIError("مدل پاسخ خالی برگرداند؛ دوباره تلاش کن یا مدل دیگری انتخاب کن.")
 
 
 def stream_preview(partial: str) -> str:
@@ -1160,7 +1338,7 @@ def stream_preview(partial: str) -> str:
     text = text.strip()
     if len(text) > 3000:
         text = "…" + text[-3000:]
-    return "✍️ LOGIX AI در حال نوشتن پاسخ...\n━━━━━━━━━━━━━━\n" + (text or "...")
+    return "✍️✨ LOGIX AI در حال نوشتن پاسخ...\n━━━━━━━━━━━━━━\n" + (text or "...")
 
 
 async def test_model_connection(model) -> tuple[bool, str]:
@@ -1171,7 +1349,7 @@ async def test_model_connection(model) -> tuple[bool, str]:
         answer = await call_ai(
             model,
             [{"role": "user", "content": "فقط بنویس: OK"}],
-            max_tokens=512,
+            max_tokens=1024,
             usage_out=usage,
         )
         elapsed = time.time() - started
@@ -1180,7 +1358,7 @@ async def test_model_connection(model) -> tuple[bool, str]:
             True,
             f"✅ مدل سالم است و پاسخ داد ({elapsed:.1f} ثانیه)\nپاسخ تست: {answer[:100]}",
         )
-    except AIError as exc:
+    except Exception as exc:  # noqa: BLE001
         record_usage(model, "test", False, usage, int((time.time() - started) * 1000))
         return False, f"❌ تست مدل ناموفق بود.\n{exc}"
 
@@ -1748,25 +1926,40 @@ def human_size(size: int) -> str:
 # ============================================================
 # انیمیشن فکر کردن + دکمه لغو + ارسال پاسخ
 # ============================================================
-THINKING_ICONS = ["🧠", "💭", "🧠", "✨"]
+THINKING_ICONS = ["🧠", "💭", "✨", "🔮", "💡", "🧠", "✨", "💭"]
 THINKING_BARS = [
-    "▰▰▱▱▱▱▱▱",
-    "▱▰▰▱▱▱▱▱",
-    "▱▱▰▰▱▱▱▱",
-    "▱▱▱▰▰▱▱▱",
-    "▱▱▱▱▰▰▱▱",
-    "▱▱▱▱▱▰▰▱",
-    "▱▱▱▱▱▱▰▰",
-    "▰▱▱▱▱▱▱▰",
+    "🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜",
+    "🟪🟦⬜⬜⬜⬜⬜⬜⬜⬜",
+    "⬜🟪🟦⬜⬜⬜⬜⬜⬜⬜",
+    "⬜⬜🟪🟦⬜⬜⬜⬜⬜⬜",
+    "⬜⬜⬜🟪🟦⬜⬜⬜⬜⬜",
+    "⬜⬜⬜⬜🟪🟦⬜⬜⬜⬜",
+    "⬜⬜⬜⬜⬜🟪🟦⬜⬜⬜",
+    "⬜⬜⬜⬜⬜⬜🟪🟦⬜⬜",
+    "⬜⬜⬜⬜⬜⬜⬜🟪🟦⬜",
+    "⬜⬜⬜⬜⬜⬜⬜⬜🟪🟦",
+    "🟦⬜⬜⬜⬜⬜⬜⬜⬜🟪",
+    "🟪🟦⬜⬜⬜⬜⬜⬜⬜⬜",
 ]
 
 
+def fa_digits(value) -> str:
+    """عددها را فارسی نشان می‌دهد."""
+    return str(value).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+
+
 def thinking_frame(frame: int, phase: str, elapsed: int) -> str:
-    """یک فریم از متن انیمیشنی «در حال فکر کردن»."""
+    """یک فریم از متن انیمیشنی زیبای «در حال فکر کردن»."""
     icon = THINKING_ICONS[frame % len(THINKING_ICONS)]
     bar = THINKING_BARS[frame % len(THINKING_BARS)]
-    dots = "." * (1 + frame % 3)
-    return f"{icon} LOGIX AI در حال فکر کردن{dots}\n{bar}\n▸ {phase}\n⏱ {elapsed} ثانیه"
+    dots = "●" * (1 + frame % 3) + "○" * (2 - frame % 3)
+    return (
+        f"{icon} ✨ LOGIX AI در حال فکر کردن {dots}\n"
+        "━━━━━━━━━━━━━━\n"
+        f"{bar}\n"
+        f"▸ {phase}\n"
+        f"⏱ {fa_digits(elapsed)} ثانیه"
+    )
 
 
 async def animate_thinking(message, state: dict) -> None:
@@ -1788,7 +1981,7 @@ async def animate_thinking(message, state: dict) -> None:
             except (BadRequest, TimedOut, NetworkError):
                 pass
         frame += 1
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(1.2)
 
 
 def split_text(text: str, limit: int = 3500) -> list[str]:
@@ -2169,9 +2362,14 @@ async def process_ai_request(
                         )
                     except AIError as stream_exc:
                         # اگر سرویس استریم را پشتیبانی نکند، همان مدل معمولی جواب می‌دهد
-                        if stream_exc.status in (400, 404, 405, 501) and not state.get(
-                            "stream_text"
-                        ):
+                        if stream_exc.status in (
+                            400,
+                            404,
+                            405,
+                            409,
+                            422,
+                            501,
+                        ) and not state.get("stream_text"):
                             result = await call_ai(candidate, msgs, usage_out=usage)
                         else:
                             raise
@@ -2183,6 +2381,8 @@ async def process_ai_request(
                         usage,
                         int((time.time() - started) * 1000),
                     )
+                    if not errors:
+                        state["first_error_status"] = exc.status
                     errors.append((candidate["name"], str(exc)))
                     state["streaming"] = False
                     state["stream_text"] = ""
@@ -2194,11 +2394,19 @@ async def process_ai_request(
                 state["stream_text"] = ""
                 state["used_model"] = candidate
                 if errors:
-                    activate_model(candidate["id"])
-                    state["notice"] = (
-                        f"🔄 مدل «{errors[0][0]}» خطا داد؛ پاسخ با مدل "
-                        f"«{candidate['name']}» گرفته شد و همین مدل فعال شد."
-                    )
+                    # فقط خطای دائمی (کلید/مدل اشتباه) مدل فعال را عوض می‌کند؛
+                    # خطای موقت مثل محدودیت لحظه‌ای مدل فعال را نگه می‌دارد.
+                    if state.get("first_error_status") in (400, 401, 403, 404):
+                        activate_model(candidate["id"])
+                        state["notice"] = (
+                            f"🔄 مدل «{errors[0][0]}» خطا داد؛ پاسخ با مدل "
+                            f"«{candidate['name']}» گرفته شد و همین مدل فعال شد."
+                        )
+                    else:
+                        state["notice"] = (
+                            f"🔄 مدل «{errors[0][0]}» موقتاً خطا داد؛ پاسخ با مدل "
+                            f"«{candidate['name']}» گرفته شد."
+                        )
                 return result
             detail = "\n".join(f"• {name}: {err}" for name, err in errors)
             raise AIError(f"همه مدل‌ها خطا دادند:\n{detail}")
@@ -2243,13 +2451,16 @@ async def process_ai_request(
         except TelegramError:
             pass
         return
-    except AIError as exc:
+    except Exception as exc:
+        if not isinstance(exc, AIError):
+            logger.exception("AI request failed")
+            exc = AIError("یک خطای پیش‌بینی‌نشده رخ داد؛ دوباره تلاش کن.")
         state["done"] = True
         animator.cancel()
         await asyncio.gather(animator, return_exceptions=True)
         try:
             await status.edit_text(
-                f"❌ {exc}",
+                f"❌ {str(exc)[:3000]}",
                 reply_markup=InlineKeyboardMarkup(
                     [
                         [btn("🤖 بررسی مدل‌ها", "models", "primary")],
