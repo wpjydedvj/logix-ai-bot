@@ -104,6 +104,30 @@ class _RedactSecrets(logging.Filter):
 for _handler in logging.getLogger().handlers:
     _handler.addFilter(_RedactSecrets())
 
+# نام، بیوگرافی و توضیح پروفایل ربات (خودکار روی تلگرام تنظیم می‌شود)
+BOT_NAME = "✨ LOGIX AI 🤖"
+BOT_BIO = (
+    "🤖 دستیار شخصی کدنویسی عرفان ✨ 💻 کد می‌نویسم 🐞 باگ می‌گیرم 🧩 ربات می‌سازم 🚀"
+)
+BOT_DESCRIPTION = (
+    "✨🤖 به LOGIX AI خوش آمدی 🤖✨\n"
+    "━━━━━━━━━━━━━━\n"
+    "🧠 دستیار شخصی و هوشمند کدنویسی عرفان\n"
+    "ایده‌ات را به زبان ساده بگو؛ کد کاملش را می‌نویسم، "
+    "تستش می‌کنم و آماده تحویل می‌دهم 🚀\n\n"
+    "💻 نوشتن کد کامل و آماده اجرا\n"
+    "🐞 تست خودکار کد و رفع باگ\n"
+    "🧩 ۱۴ قالب آماده ساخت ربات تلگرامی\n"
+    "📁 ذخیره پروژه‌ها با نسخه‌بندی\n"
+    "📎 تحلیل همه فرمت‌های فایل و عکس\n"
+    "⚡ پاسخ زنده و مدل جایگزین خودکار\n"
+    "👑 پنل مدیریت مدل‌های هوش مصنوعی\n"
+    "🔒 امن و شخصی؛ فقط برای مالک ربات\n"
+    "━━━━━━━━━━━━━━\n"
+    "👇 برای شروع، دکمه شروع را بزن"
+)
+
+
 SYSTEM_PROMPT = """تو LOGIX AI هستی؛ یک مهندس نرم‌افزار ارشد و دستیار شخصی کدنویسی.
 قوانین پاسخ:
 - همیشه به زبان فارسی روان و ساده پاسخ بده، مگر کاربر زبان دیگری بخواهد.
@@ -4137,11 +4161,9 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def post_init(app: Application) -> None:
     """نام و توضیح ربات را خودکار LOGIX AI می‌کند."""
     try:
-        await app.bot.set_my_name("LOGIX AI")
-        await app.bot.set_my_short_description("دستیار شخصی کدنویسی عرفان")
-        await app.bot.set_my_description(
-            "LOGIX AI؛ ربات شخصی کدنویسی با تست خودکار کد، رفع باگ و پنل مدیریت مدل‌ها."
-        )
+        await app.bot.set_my_name(BOT_NAME)
+        await app.bot.set_my_short_description(BOT_BIO)
+        await app.bot.set_my_description(BOT_DESCRIPTION)
         await app.bot.set_my_commands([])
     except TelegramError as exc:
         logger.warning("Could not set bot profile: %s", exc)
