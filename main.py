@@ -119,7 +119,7 @@ BOT_DESCRIPTION = (
     "تستش می‌کنم و آماده تحویل می‌دهم 🚀\n\n"
     "💻 نوشتن کد کامل و آماده اجرا\n"
     "🐞 تست خودکار کد و رفع باگ\n"
-    "🧩 ۱۴ قالب آماده ساخت ربات تلگرامی\n"
+    "🧩 ۲۰ قالب آماده ساخت ربات تلگرامی\n"
     "📁 ذخیره پروژه‌ها با نسخه‌بندی\n"
     "📎 تحلیل همه فرمت‌های فایل و عکس\n"
     "⚡ پاسخ زنده و مدل جایگزین خودکار\n"
@@ -853,6 +853,9 @@ def usage_summary() -> dict:
             " COALESCE(SUM(prompt_tokens),0) AS pt,"
             " COALESCE(SUM(completion_tokens),0) AS ct,"
             " MAX(created_at) AS last_used FROM usage_log"
+            " WHERE EXISTS (SELECT 1 FROM models"
+            " WHERE models.name = usage_log.model_name"
+            " AND models.model_id = usage_log.model_code)"
             " GROUP BY model_name, model_code ORDER BY tokens DESC, req DESC"
         ).fetchall()
     return {"total": total, "today": today_row, "per_model": per_model}
@@ -888,12 +891,8 @@ def main_menu_kb() -> InlineKeyboardMarkup:
                 btn("📎 ارسال فایل", "mode:file", "success"),
             ],
             [
-                btn("🤖 مدل‌های من", "models", "primary"),
-                btn("👑 پنل مدیریت", "admin", "success"),
-            ],
-            [
                 btn("📁 پروژه‌های من", "projects", "success"),
-                btn("📊 آمار مصرف", "stats", "primary"),
+                btn("👑 پنل مدیریت", "admin", "primary"),
             ],
             [btn("🧩 قالب‌های آماده ربات", "templates", "success")],
             [
@@ -923,24 +922,16 @@ def cancel_kb() -> InlineKeyboardMarkup:
 def welcome_text() -> str:
     model = active_model()
     if model:
-        model_line = f"🤖 مدل فعال: {model['name']} ({model['model_id']})"
-        status_line = "🟢 وضعیت: آماده کدنویسی"
+        model_line = f"🤖 مدل فعال: {model['name']}"
     else:
-        model_line = "⚠️ هنوز مدلی اضافه نشده است"
-        status_line = "🟡 وضعیت: از پنل مدیریت اولین مدل را اضافه کن"
+        model_line = "⚠️ هنوز مدلی اضافه نشده؛ از پنل مدیریت اضافه کن"
     return (
-        "✨🤖 LOGIX AI 🤖✨\n"
-        "━━━━━━━━━━━━━━━━\n"
-        "👋 سلام عرفان، خوش آمدی!\n\n"
-        "🧠 من دستیار شخصی کدنویسی تو هستم؛\n"
-        "ایده‌ات را به زبان ساده بگو، کد کاملش را می‌نویسم،\n"
-        "تستش می‌کنم و آماده تحویل می‌دهم.\n\n"
-        "💻 نوشتن کد   •   🐞 تست و رفع باگ\n"
-        "💬 چت کدنویسی   •   📎 تحلیل هر فایل\n"
-        "━━━━━━━━━━━━━━━━\n"
-        f"{model_line}\n"
-        f"{status_line}\n\n"
-        "👇 از دکمه‌های زیر شروع کن"
+        "🤖 LOGIX AI\n"
+        "━━━━━━━━━━━━━━\n"
+        "سلام عرفان 👋\n"
+        "ایده‌ات را ساده بگو؛ کد کاملش را می‌نویسم و تست می‌کنم.\n\n"
+        f"{model_line}\n\n"
+        "👇 از دکمه‌ها شروع کن"
     )
 
 
@@ -2026,28 +2017,14 @@ def fa_digits(value) -> str:
     return str(value).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
 
 
-THINKING_SPINNER = ["◐", "◓", "◑", "◒"]
-THINKING_WAVE = "▁▂▃▄▅▆▇█▇▆▅▄▃▂"
-THINKING_ORBS = ["🟣", "🔵", "🟣", "✨", "🔵", "🟣", "💜", "🔵"]
+THINKING_SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 
 
 def thinking_frame(frame: int, phase: str, elapsed: int) -> str:
-    """فریم انیمیشن فکر کردن: موج متحرک، چرخان و گوی‌های رنگی."""
+    """انیمیشن فکر کردن ساده و کوچک: چرخان نقطه‌ای، مرحله و زمان."""
     spinner = THINKING_SPINNER[frame % len(THINKING_SPINNER)]
-    orb = THINKING_ORBS[frame % len(THINKING_ORBS)]
-    wave = "".join(THINKING_WAVE[(frame + i) % len(THINKING_WAVE)] for i in range(14))
-    trail = "".join(
-        "🟪" if i == frame % 7 else "🟦" if i == (frame + 3) % 7 else "⬜"
-        for i in range(7)
-    )
-    dots = "·" * (1 + frame % 3)
-    return (
-        f"{orb} LOGIX AI در حال فکر کردن{dots}\n"
-        f"{wave}\n"
-        f"{spinner} {phase}\n"
-        f"{trail}\n"
-        f"⏱ {fa_digits(elapsed)} ثانیه"
-    )
+    dots = "." * (1 + frame % 3)
+    return f"{spinner} در حال فکر کردن{dots}\n{phase} · {fa_digits(elapsed)} ثانیه"
 
 
 async def animate_thinking(message, state: dict) -> None:
@@ -2647,11 +2624,10 @@ def admin_text() -> str:
         "━━━━━━━━━━━━━━\n"
         + warning
         + f"🤖 مدل فعال: {model['name'] if model else '—'}\n"
-        f"📦 تعداد مدل‌ها: {len(models)} | 📁 پروژه‌ها: {len(list_projects(1000))}\n"
-        f"💬 درخواست‌های انجام‌شده: {get_stat('total_requests')}\n"
-        f"💾 حجم دیتابیس: {db_size} | آخرین بکاپ: {get_setting('last_backup') or '—'}\n"
-        f"⏱ مدت روشن بودن ربات: {uptime_min} دقیقه\n\n"
-        "از دکمه‌های زیر مدل‌های خودت را اضافه، تست یا حذف کن 👇"
+        f"📦 مدل‌ها: {len(models)}  |  📁 پروژه‌ها: {len(list_projects(1000))}\n"
+        f"💾 دیتابیس: {db_size}  |  آخرین بکاپ: {get_setting('last_backup') or '—'}\n"
+        f"⏱ روشن از {uptime_min} دقیقه پیش\n\n"
+        "👇 انتخاب کن"
     )
 
 
@@ -2660,14 +2636,14 @@ def admin_kb() -> InlineKeyboardMarkup:
         [
             [
                 btn("➕ افزودن مدل جدید", "model:add", "success"),
-                btn("📋 لیست مدل‌ها", "models", "primary"),
+                btn("🤖 مدل‌های من", "models", "primary"),
             ],
             [
                 btn("🧪 تست مدل فعال", "model:test_active", "primary"),
                 btn("🗑 حذف مدل", "model:delete_list", "danger"),
             ],
             [
-                btn("📊 آمار مصرف مدل‌ها", "stats", "success"),
+                btn("📊 آمار مصرف", "stats", "success"),
                 btn("📁 پروژه‌های من", "projects", "primary"),
             ],
             [
@@ -3689,6 +3665,186 @@ TEMPLATES.update(
 )
 
 
+TEMPLATES.update(
+    {
+        "music": {
+            "title": "🎵 ربات موزیک",
+            "desc": "جستجو و دانلود آهنگ با لیست علاقه‌مندی",
+            "features": (
+                "جستجوی آهنگ با اسم خواننده، ارسال فایل صوتی، لیست "
+                "علاقه‌مندی هر کاربر، آهنگ‌های پرطرفدار، پنل مدیریت و آمار"
+            ),
+            "questions": [
+                ("name", "اسم ربات", "اسم ربات موزیکت چیست؟ بنویس و بفرست.", None),
+                (
+                    "source",
+                    "منبع آهنگ",
+                    "آهنگ‌ها از کجا بیایند؟",
+                    ["📁 فایل‌هایی که مدیر آپلود می‌کند", "🌐 جستجو در اینترنت"],
+                ),
+                (
+                    "favorites",
+                    "علاقه‌مندی",
+                    "لیست علاقه‌مندی برای هر کاربر داشته باشد؟",
+                    ["✅ بله", "❌ نه"],
+                ),
+                (
+                    "forced_join",
+                    "عضویت اجباری",
+                    "عضویت اجباری در کانال داشته باشد؟",
+                    ["✅ بله", "❌ نه"],
+                ),
+            ],
+        },
+        "finance": {
+            "title": "💰 ربات حسابداری شخصی",
+            "desc": "ثبت درآمد و هزینه با گزارش ماهانه",
+            "features": (
+                "ثبت درآمد و هزینه با دسته‌بندی، گزارش روزانه و ماهانه، "
+                "بودجه ماهانه و هشدار خرج زیاد، نمودار متنی و خروجی اکسل"
+            ),
+            "questions": [
+                ("name", "اسم ربات", "اسم ربات حسابداری‌ات چیست؟ بنویس و بفرست.", None),
+                (
+                    "currency",
+                    "واحد پول",
+                    "واحد پول چه باشد؟",
+                    ["🇮🇷 تومان", "💵 دلار", "🔀 هر دو"],
+                ),
+                (
+                    "report",
+                    "گزارش خودکار",
+                    "گزارش خودکار بفرستد؟",
+                    ["📅 روزانه", "🗓 ماهانه", "❌ نه"],
+                ),
+                (
+                    "budget",
+                    "بودجه",
+                    "سقف بودجه ماهانه و هشدار داشته باشد؟",
+                    ["✅ بله", "❌ نه"],
+                ),
+            ],
+        },
+        "fitness": {
+            "title": "🏋️ ربات ورزش و رژیم",
+            "desc": "برنامه تمرین، رژیم غذایی و یادآوری روزانه",
+            "features": (
+                "برنامه تمرین هفتگی بر اساس هدف، رژیم غذایی، ثبت وزن و "
+                "پیشرفت، یادآوری تمرین و نوشیدن آب، چالش روزانه"
+            ),
+            "questions": [
+                ("name", "اسم ربات", "اسم ربات ورزشی‌ات چیست؟ بنویس و بفرست.", None),
+                (
+                    "goal",
+                    "هدف اصلی",
+                    "هدف اصلی کاربران چیست؟",
+                    ["🔥 کاهش وزن", "💪 عضله‌سازی", "🏃 تناسب اندام"],
+                ),
+                (
+                    "place",
+                    "محل تمرین",
+                    "تمرین‌ها کجا انجام می‌شوند؟",
+                    ["🏠 خانه", "🏋️ باشگاه", "🔀 هر دو"],
+                ),
+                (
+                    "reminder",
+                    "یادآوری",
+                    "یادآوری روزانه تمرین داشته باشد؟",
+                    ["✅ بله", "❌ نه"],
+                ),
+            ],
+        },
+        "exam": {
+            "title": "🎓 ربات آزمون و تست",
+            "desc": "آزمون چهارگزینه‌ای با نمره و رتبه‌بندی",
+            "features": (
+                "بانک سؤال چهارگزینه‌ای با دسته‌بندی درس، آزمون زمان‌دار، "
+                "نمره و پاسخ‌نامه، جدول رتبه‌بندی، پنل مدیریت سؤال‌ها"
+            ),
+            "questions": [
+                ("name", "اسم ربات", "اسم ربات آزمونت چیست؟ بنویس و بفرست.", None),
+                (
+                    "subject",
+                    "موضوع آزمون",
+                    "آزمون‌ها درباره چیست؟",
+                    ["📚 درسی و کنکور", "🌍 زبان", "🧠 عمومی"],
+                ),
+                (
+                    "timer",
+                    "زمان آزمون",
+                    "آزمون زمان‌دار باشد؟",
+                    ["⏱ بله", "❌ نه"],
+                ),
+                (
+                    "ranking",
+                    "رتبه‌بندی",
+                    "جدول رتبه‌بندی کاربران داشته باشد؟",
+                    ["✅ بله", "❌ نه"],
+                ),
+            ],
+        },
+        "book": {
+            "title": "📚 ربات کتابخانه",
+            "desc": "جستجو و دانلود کتاب با دسته‌بندی",
+            "features": (
+                "جستجوی کتاب با اسم و نویسنده، دسته‌بندی موضوعی، ارسال فایل "
+                "PDF، کتاب‌های پرطرفدار، درخواست کتاب و پنل مدیریت"
+            ),
+            "questions": [
+                ("name", "اسم ربات", "اسم ربات کتابخانه‌ات چیست؟ بنویس و بفرست.", None),
+                (
+                    "genre",
+                    "موضوع کتاب‌ها",
+                    "کتاب‌ها بیشتر چه موضوعی باشند؟",
+                    ["📖 رمان و داستان", "🧠 روانشناسی و موفقیت", "📚 همه موضوع‌ها"],
+                ),
+                (
+                    "request",
+                    "درخواست کتاب",
+                    "کاربر بتواند کتاب درخواست کند؟",
+                    ["✅ بله", "❌ نه"],
+                ),
+                (
+                    "forced_join",
+                    "عضویت اجباری",
+                    "عضویت اجباری در کانال داشته باشد؟",
+                    ["✅ بله", "❌ نه"],
+                ),
+            ],
+        },
+        "file_shop": {
+            "title": "💾 ربات فروش فایل",
+            "desc": "فروش فایل دیجیتال با تحویل خودکار",
+            "features": (
+                "لیست فایل‌ها با توضیح و قیمت، پرداخت کارت‌به‌کارت با تأیید "
+                "مدیر، تحویل خودکار فایل بعد از پرداخت، کد تخفیف و آمار فروش"
+            ),
+            "questions": [
+                ("name", "اسم فروشگاه", "اسم فروشگاه فایلت چیست؟ بنویس و بفرست.", None),
+                (
+                    "file_type",
+                    "نوع فایل",
+                    "چه فایلی می‌فروشی؟",
+                    ["🎓 دوره و آموزش", "💻 سورس و قالب", "📄 جزوه و کتاب"],
+                ),
+                (
+                    "payment",
+                    "روش پرداخت",
+                    "پرداخت چطور باشد؟",
+                    ["💳 کارت‌به‌کارت", "🏦 درگاه زرین‌پال", "🔀 هر دو"],
+                ),
+                (
+                    "discount",
+                    "کد تخفیف",
+                    "کد تخفیف داشته باشد؟",
+                    ["✅ بله", "❌ نه"],
+                ),
+            ],
+        },
+    }
+)
+
+
 def start_template_flow(key: str) -> dict:
     return {"template": key, "step": 0, "answers": {}}
 
@@ -4082,9 +4238,22 @@ async def fetch_provider_models(model) -> list[dict]:
 
 
 async def scan_image_models() -> tuple[list[dict], list[str]]:
-    """همه سایت‌های اضافه‌شده را می‌گردد و مدل‌های ساخت عکس را پیدا می‌کند."""
+    """مدل‌های اضافه‌شده به ربات و فهرست مدل‌های سایت‌ها را برای ساخت عکس چک می‌کند."""
     found: list[dict] = []
     errors: list[str] = []
+
+    def add_found(image_model: str, provider: str, db_id: int) -> None:
+        if not any(item["image_model"] == image_model for item in found):
+            found.append(
+                {"image_model": image_model, "provider": provider, "db_id": db_id}
+            )
+
+    # اول خود مدل‌هایی که به ربات اضافه شده‌اند
+    for model in list_models():
+        if is_image_model_entry({"id": model["model_id"]}):
+            add_found(model["model_id"], model["provider"], model["id"])
+
+    # بعد فهرست کامل مدل‌های هر سایت
     seen_providers = set()
     for model in list_models():
         provider_key = (normalize_base_url(model["base_url"]), model["api_key"])
@@ -4098,25 +4267,21 @@ async def scan_image_models() -> tuple[list[dict], list[str]]:
             continue
         for entry in entries:
             if is_image_model_entry(entry):
-                found.append(
-                    {
-                        "image_model": str(entry.get("id")),
-                        "provider": model["provider"],
-                        "db_id": model["id"],
-                    }
-                )
-        # خود مدل‌های اضافه‌شده هم اگر تصویری باشند شناخته شوند
-        if is_image_model_entry({"id": model["model_id"]}) and not any(
-            item["image_model"] == model["model_id"] for item in found
-        ):
-            found.append(
-                {
-                    "image_model": model["model_id"],
-                    "provider": model["provider"],
-                    "db_id": model["id"],
-                }
-            )
+                add_found(str(entry.get("id")), model["provider"], model["id"])
     return found, errors
+
+
+def added_models_image_report() -> str:
+    """می‌گوید هر مدل اضافه‌شده به ربات عکس می‌سازد یا نه."""
+    lines = []
+    for model in list_models():
+        mark = (
+            "🎨 عکس می‌سازد"
+            if is_image_model_entry({"id": model["model_id"]})
+            else "▫️ مدل متنی"
+        )
+        lines.append(f"• {model['name']} ({model['model_id']}): {mark}")
+    return "\n".join(lines)
 
 
 async def generate_image(prompt: str) -> bytes:
@@ -4816,6 +4981,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 rows.append([btn("👑 پنل مدیریت", "admin", "primary")])
                 text = (
                     "🎨 مدل‌های ساخت عکس پیدا شد\n━━━━━━━━━━━━━━\n"
+                    "🤖 مدل‌های خود ربات:\n"
+                    + added_models_image_report()
+                    + "\n\n🔍 مدل‌های تصویری سایت‌ها:\n"
                     + "\n".join(
                         f"✅ {item['image_model']} — سایت {item['provider']}"
                         for item in found[:20]
@@ -4833,7 +5001,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 )
                 await query.edit_message_text(
                     "🎨 مدل ساخت عکس\n━━━━━━━━━━━━━━\n"
-                    "در سایت‌هایی که اضافه کرده‌ای مدل ساخت عکسی پیدا نشد؛ "
+                    "🤖 مدل‌های خود ربات:\n"
+                    + added_models_image_report()
+                    + "\n\nدر سایت‌هایی که اضافه کرده‌ای مدل ساخت عکسی پیدا نشد؛ "
                     "یعنی این سایت‌ها یا مدل عکس ندارند یا فهرست مدل‌هایشان "
                     "را نشان نمی‌دهند." + error_text,
                     reply_markup=InlineKeyboardMarkup(
