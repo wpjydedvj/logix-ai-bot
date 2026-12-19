@@ -837,10 +837,12 @@ def usage_summary() -> dict:
             "SELECT COUNT(*) AS req, COALESCE(SUM(success),0) AS ok,"
             " COALESCE(SUM(total_tokens),0) AS tokens,"
             " COALESCE(SUM(prompt_tokens),0) AS pt,"
-            " COALESCE(SUM(completion_tokens),0) AS ct FROM usage_log"
+            " COALESCE(SUM(completion_tokens),0) AS ct,"
+            " COALESCE(AVG(duration_ms),0) AS avg_ms FROM usage_log"
         ).fetchone()
         today_row = conn.execute(
-            "SELECT COUNT(*) AS req, COALESCE(SUM(total_tokens),0) AS tokens"
+            "SELECT COUNT(*) AS req, COALESCE(SUM(success),0) AS ok,"
+            " COALESCE(SUM(total_tokens),0) AS tokens"
             " FROM usage_log WHERE created_at LIKE ?",
             (today + "%",),
         ).fetchone()
@@ -848,8 +850,10 @@ def usage_summary() -> dict:
             "SELECT model_name, model_code, COUNT(*) AS req,"
             " COALESCE(SUM(success),0) AS ok,"
             " COALESCE(SUM(total_tokens),0) AS tokens,"
+            " COALESCE(SUM(prompt_tokens),0) AS pt,"
+            " COALESCE(SUM(completion_tokens),0) AS ct,"
             " MAX(created_at) AS last_used FROM usage_log"
-            " GROUP BY model_name, model_code ORDER BY req DESC"
+            " GROUP BY model_name, model_code ORDER BY tokens DESC, req DESC"
         ).fetchall()
     return {"total": total, "today": today_row, "per_model": per_model}
 
@@ -2018,38 +2022,30 @@ def human_size(size: int) -> str:
 # ============================================================
 # انیمیشن فکر کردن + دکمه لغو + ارسال پاسخ
 # ============================================================
-THINKING_ICONS = ["🧠", "💭", "✨", "🔮", "💡", "🧠", "✨", "💭"]
-THINKING_BARS = [
-    "🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜",
-    "🟪🟦⬜⬜⬜⬜⬜⬜⬜⬜",
-    "⬜🟪🟦⬜⬜⬜⬜⬜⬜⬜",
-    "⬜⬜🟪🟦⬜⬜⬜⬜⬜⬜",
-    "⬜⬜⬜🟪🟦⬜⬜⬜⬜⬜",
-    "⬜⬜⬜⬜🟪🟦⬜⬜⬜⬜",
-    "⬜⬜⬜⬜⬜🟪🟦⬜⬜⬜",
-    "⬜⬜⬜⬜⬜⬜🟪🟦⬜⬜",
-    "⬜⬜⬜⬜⬜⬜⬜🟪🟦⬜",
-    "⬜⬜⬜⬜⬜⬜⬜⬜🟪🟦",
-    "🟦⬜⬜⬜⬜⬜⬜⬜⬜🟪",
-    "🟪🟦⬜⬜⬜⬜⬜⬜⬜⬜",
-]
-
-
 def fa_digits(value) -> str:
-    """عددها را فارسی نشان می‌دهد."""
     return str(value).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
 
 
+THINKING_SPINNER = ["◐", "◓", "◑", "◒"]
+THINKING_WAVE = "▁▂▃▄▅▆▇█▇▆▅▄▃▂"
+THINKING_ORBS = ["🟣", "🔵", "🟣", "✨", "🔵", "🟣", "💜", "🔵"]
+
+
 def thinking_frame(frame: int, phase: str, elapsed: int) -> str:
-    """یک فریم از متن انیمیشنی زیبای «در حال فکر کردن»."""
-    icon = THINKING_ICONS[frame % len(THINKING_ICONS)]
-    bar = THINKING_BARS[frame % len(THINKING_BARS)]
-    dots = "●" * (1 + frame % 3) + "○" * (2 - frame % 3)
+    """فریم انیمیشن فکر کردن: موج متحرک، چرخان و گوی‌های رنگی."""
+    spinner = THINKING_SPINNER[frame % len(THINKING_SPINNER)]
+    orb = THINKING_ORBS[frame % len(THINKING_ORBS)]
+    wave = "".join(THINKING_WAVE[(frame + i) % len(THINKING_WAVE)] for i in range(14))
+    trail = "".join(
+        "🟪" if i == frame % 7 else "🟦" if i == (frame + 3) % 7 else "⬜"
+        for i in range(7)
+    )
+    dots = "·" * (1 + frame % 3)
     return (
-        f"{icon} ✨ LOGIX AI در حال فکر کردن {dots}\n"
-        "━━━━━━━━━━━━━━\n"
-        f"{bar}\n"
-        f"▸ {phase}\n"
+        f"{orb} LOGIX AI در حال فکر کردن{dots}\n"
+        f"{wave}\n"
+        f"{spinner} {phase}\n"
+        f"{trail}\n"
         f"⏱ {fa_digits(elapsed)} ثانیه"
     )
 
@@ -2683,7 +2679,10 @@ def admin_kb() -> InlineKeyboardMarkup:
                 ),
                 btn("🎨 مدل ساخت عکس", "imagegen:model", "primary"),
             ],
-            [btn("💾 گرفتن بکاپ دیتابیس", "backup", "success")],
+            [
+                btn("💾 گرفتن بکاپ", "backup", "success"),
+                btn("📥 افزودن بکاپ", "backup:restore_start", "primary"),
+            ],
             [btn("🏠 منوی اصلی", "menu", "primary")],
         ]
     )
@@ -2904,43 +2903,73 @@ def fmt_number(value: int) -> str:
     return f"{int(value or 0):,}".replace(",", "٬")
 
 
+def _usage_bar(value: int, maximum: int, width: int = 10) -> str:
+    """نوار مصرف رنگی متناسب با بیشترین مقدار."""
+    if maximum <= 0:
+        return "⬜" * width
+    filled = max(1, round(value / maximum * width)) if value else 0
+    return "🟪" * filled + "⬜" * (width - filled)
+
+
 def stats_text() -> str:
     summary = usage_summary()
     total, today = summary["total"], summary["today"]
+    req, ok = total["req"], total["ok"]
+    success_rate = round(ok / req * 100) if req else 0
+    avg_tokens = round(total["tokens"] / req) if req else 0
+    avg_seconds = (total["avg_ms"] or 0) / 1000
     lines = [
-        "📊 آمار مصرف مدل‌ها",
-        "━━━━━━━━━━━━━━",
+        "📊 آمار مصرف LOGIX AI",
+        "━━━━━━━━━━━━━━━━",
+        "🌐 کلی",
         (
-            f"💬 کل درخواست‌ها: {fmt_number(total['req'])}"
-            f" (موفق: {fmt_number(total['ok'])}، ناموفق: {fmt_number(total['req'] - total['ok'])})"
+            f"💬 درخواست‌ها: {fmt_number(req)}  |  ✅ موفق: {fmt_number(ok)}"
+            f"  |  ❌ ناموفق: {fmt_number(req - ok)}"
         ),
         (
-            f"🔢 کل توکن‌ها: {fmt_number(total['tokens'])}"
-            f" (ورودی: {fmt_number(total['pt'])}، خروجی: {fmt_number(total['ct'])})"
+            f"🎯 نرخ موفقیت: {fa_digits(success_rate)}٪"
+            f"  |  ⚡ میانگین پاسخ: {fa_digits(f'{avg_seconds:.1f}')} ثانیه"
         ),
+        "",
+        "🔢 توکن‌ها",
+        f"🧮 مجموع: {fmt_number(total['tokens'])} توکن",
+        f"📥 ورودی: {fmt_number(total['pt'])}  |  📤 خروجی: {fmt_number(total['ct'])}",
+        f"📈 میانگین هر درخواست: {fmt_number(avg_tokens)} توکن",
+        "",
+        "📅 امروز",
         (
-            f"📅 امروز: {fmt_number(today['req'])} درخواست،"
-            f" {fmt_number(today['tokens'])} توکن"
+            f"💬 {fmt_number(today['req'])} درخواست"
+            f" (✅ {fmt_number(today['ok'])})"
+            f"  |  🔢 {fmt_number(today['tokens'])} توکن"
         ),
         "",
     ]
     if summary["per_model"]:
-        lines.append("🤖 مصرف هر مدل:")
-        for row in summary["per_model"]:
-            tokens = (
-                f"{fmt_number(row['tokens'])} توکن"
+        lines.append("🏆 مصرف هر مدل")
+        lines.append("━━━━━━━━━━━━━━━━")
+        max_tokens = max(row["tokens"] for row in summary["per_model"])
+        medals = ["🥇", "🥈", "🥉"]
+        for i, row in enumerate(summary["per_model"]):
+            medal = medals[i] if i < len(medals) else "▫️"
+            lines.append(f"{medal} {row['model_name']}")
+            lines.append(f"   {_usage_bar(row['tokens'], max_tokens)}")
+            token_line = (
+                f"🔢 {fmt_number(row['tokens'])} توکن"
+                f" (📥 {fmt_number(row['pt'])} | 📤 {fmt_number(row['ct'])})"
                 if row["tokens"]
-                else "توکن ثبت نشده"
+                else "🔢 توکن ثبت نشده"
             )
             lines.append(
-                f"• {row['model_name']} ({row['model_code']}):"
-                f" {fmt_number(row['req'])} درخواست، {tokens}"
-                f" | آخرین استفاده: {row['last_used'] or '—'}"
+                f"   💬 {fmt_number(row['req'])} درخواست"
+                f" (✅ {fmt_number(row['ok'])})  |  {token_line}"
             )
+            lines.append(f"   🕐 آخرین استفاده: {row['last_used'] or '—'}")
+            lines.append("")
     else:
         lines.append("هنوز درخواستی ثبت نشده است؛ آمار از این نسخه به بعد ثبت می‌شود.")
+        lines.append("")
     lines.append(
-        "\nℹ️ بعضی سرویس‌ها تعداد توکن را گزارش نمی‌کنند؛"
+        "ℹ️ بعضی سرویس‌ها تعداد توکن را گزارش نمی‌کنند؛"
         " در آن صورت فقط تعداد درخواست شمرده می‌شود."
     )
     return "\n".join(lines)
@@ -4390,7 +4419,20 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                     "مدل‌ها، پروژه‌ها و آمار داخل این فایل است و کلیدهای API "
                     "به صورت رمزنگاری‌شده ذخیره شده‌اند؛ با این حال فایل را "
                     "جای امن نگه دار و برای کسی نفرست.\n"
-                    "برای بازگردانی، همین فایل را برای ربات بفرست."
+                    "برای بازگردانی، از پنل مدیریت دکمه «📥 افزودن بکاپ» را بزن و همین فایل را بفرست."
+                ),
+            )
+
+        elif data == "backup:restore_start":
+            context.user_data["flow"] = {"step": "awaiting_backup"}
+            await query.edit_message_text(
+                "📥 افزودن بکاپ\n━━━━━━━━━━━━━━\n"
+                "فایل بکاپی که قبلاً از ربات گرفتی (با پسوند .db) را همین‌جا "
+                "به صورت فایل بفرست.\n\n"
+                "⚠️ بعد از تأیید تو، مدل‌ها، پروژه‌ها، حافظه و آمار فعلی با "
+                "محتوای بکاپ جایگزین می‌شوند.",
+                reply_markup=InlineKeyboardMarkup(
+                    [[btn("❌ انصراف", "admin", "danger")]]
                 ),
             )
 
@@ -5089,7 +5131,19 @@ async def on_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await status.edit_text(f"❌ دانلود فایل ناموفق بود: {exc}")
         return
 
-    if filename.lower().endswith((".db", ".sqlite", ".sqlite3")):
+    awaiting_backup = (context.user_data.get("flow") or {}).get(
+        "step"
+    ) == "awaiting_backup"
+    if awaiting_backup and not data.startswith(b"SQLite format 3"):
+        await status.edit_text(
+            "⚠️ این فایل بکاپ معتبر LOGIX AI نیست.\n"
+            "فایل بکاپ درست را که از ربات گرفتی (پسوند .db) دوباره بفرست، "
+            "یا از دکمه انصراف برگرد.",
+            reply_markup=InlineKeyboardMarkup([[btn("❌ انصراف", "admin", "danger")]]),
+        )
+        return
+    if awaiting_backup or filename.lower().endswith((".db", ".sqlite", ".sqlite3")):
+        context.user_data.pop("flow", None)
         context.user_data["pending_restore"] = data
         await status.edit_text(
             "💾 این فایل شبیه بکاپ دیتابیس LOGIX AI است.\n\n"
