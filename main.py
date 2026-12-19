@@ -147,6 +147,31 @@ def init_db() -> None:
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS projects (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                answer TEXT NOT NULL,
+                files_json TEXT NOT NULL,
+                test_report TEXT NOT NULL DEFAULT '',
+                model_name TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS usage_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                model_db_id INTEGER,
+                model_name TEXT NOT NULL DEFAULT '',
+                model_code TEXT NOT NULL DEFAULT '',
+                provider TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL DEFAULT 'chat',
+                success INTEGER NOT NULL DEFAULT 1,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
             """
         )
 
@@ -250,6 +275,141 @@ def get_stat(key: str) -> int:
 
 
 # ============================================================
+# پروژه‌های ذخیره‌شده (هر پاسخ دارای کد خودکار ذخیره می‌شود)
+# ============================================================
+def make_project_title(prompt: str, mode: str = "") -> str:
+    for line in (prompt or "").splitlines():
+        title = re.sub(r"^[#>*\-\s]+", "", line).strip()
+        if len(title) >= 4:
+            return title[:55] + ("…" if len(title) > 55 else "")
+    return MODE_TITLES.get(mode, "پروژه بدون نام")
+
+
+def save_project(title: str, mode: str, prompt: str, answer: str,
+                 files: list[dict], test_report: str, model_name: str) -> int | None:
+    if not files:
+        return None
+    with db() as conn:
+        cur = conn.execute(
+            "INSERT INTO projects (title, mode, prompt, answer, files_json,"
+            " test_report, model_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (title, mode, prompt[:4000], answer[:60000],
+             json.dumps(files, ensure_ascii=False), test_report[:8000],
+             model_name, datetime.now().strftime("%Y-%m-%d %H:%M")),
+        )
+        return int(cur.lastrowid)
+
+
+def list_projects(limit: int = 15) -> list[sqlite3.Row]:
+    with db() as conn:
+        return conn.execute(
+            "SELECT * FROM projects ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+
+
+def get_project(project_id: int) -> sqlite3.Row | None:
+    with db() as conn:
+        return conn.execute(
+            "SELECT * FROM projects WHERE id = ?", (project_id,)
+        ).fetchone()
+
+
+def delete_project(project_id: int) -> None:
+    with db() as conn:
+        conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+
+
+def project_files(project) -> list[dict]:
+    try:
+        files = json.loads(project["files_json"] or "[]")
+        return files if isinstance(files, list) else []
+    except (ValueError, TypeError):
+        return []
+
+
+def make_project_zip(project) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+        for item in project_files(project):
+            zf.writestr(item.get("filename") or "code.txt", item.get("code") or "")
+        zf.writestr("درخواست.txt", project["prompt"] or "")
+        zf.writestr("توضیحات.txt", project["answer"] or "")
+        if project["test_report"]:
+            zf.writestr("گزارش-تست.txt", project["test_report"])
+    return buffer.getvalue()
+
+
+# ============================================================
+# آمار مصرف مدل‌ها (تعداد درخواست و توکن هر مدل)
+# ============================================================
+def parse_usage(data: dict) -> dict:
+    usage = (data or {}).get("usage") or {}
+    prompt_tokens = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+    completion_tokens = int(
+        usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+    total_tokens = int(usage.get("total_tokens") or 0) or (
+        prompt_tokens + completion_tokens)
+    return {"prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": total_tokens}
+
+
+def record_usage(model, kind: str, success: bool,
+                 usage: dict | None = None, duration_ms: int = 0) -> None:
+    try:
+        usage = usage or {}
+        model_db_id = model["id"] if "id" in model.keys() else None
+        with db() as conn:
+            conn.execute(
+                "INSERT INTO usage_log (model_db_id, model_name, model_code,"
+                " provider, kind, success, prompt_tokens, completion_tokens,"
+                " total_tokens, duration_ms, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (model_db_id, model["name"] or "", model["model_id"] or "",
+                 model["provider"] or "", kind, 1 if success else 0,
+                 int(usage.get("prompt_tokens") or 0),
+                 int(usage.get("completion_tokens") or 0),
+                 int(usage.get("total_tokens") or 0), int(duration_ms),
+                 datetime.now().strftime("%Y-%m-%d %H:%M")),
+            )
+    except Exception:
+        logger.exception("ثبت آمار مصرف ناموفق بود")
+
+
+def usage_summary() -> dict:
+    today = datetime.now().strftime("%Y-%m-%d")
+    with db() as conn:
+        total = conn.execute(
+            "SELECT COUNT(*) AS req, COALESCE(SUM(success),0) AS ok,"
+            " COALESCE(SUM(total_tokens),0) AS tokens,"
+            " COALESCE(SUM(prompt_tokens),0) AS pt,"
+            " COALESCE(SUM(completion_tokens),0) AS ct FROM usage_log"
+        ).fetchone()
+        today_row = conn.execute(
+            "SELECT COUNT(*) AS req, COALESCE(SUM(total_tokens),0) AS tokens"
+            " FROM usage_log WHERE created_at LIKE ?", (today + "%",)
+        ).fetchone()
+        per_model = conn.execute(
+            "SELECT model_name, model_code, COUNT(*) AS req,"
+            " COALESCE(SUM(success),0) AS ok,"
+            " COALESCE(SUM(total_tokens),0) AS tokens,"
+            " MAX(created_at) AS last_used FROM usage_log"
+            " GROUP BY model_name, model_code ORDER BY req DESC"
+        ).fetchall()
+    return {"total": total, "today": today_row, "per_model": per_model}
+
+
+def model_usage(model) -> sqlite3.Row:
+    with db() as conn:
+        return conn.execute(
+            "SELECT COUNT(*) AS req, COALESCE(SUM(success),0) AS ok,"
+            " COALESCE(SUM(total_tokens),0) AS tokens FROM usage_log"
+            " WHERE model_name = ? AND model_code = ?",
+            (model["name"], model["model_id"]),
+        ).fetchone()
+
+
+# ============================================================
 # دکمه‌های شیشه‌ای رنگی
 # style: primary = آبی | success = سبز | danger = قرمز
 # ============================================================
@@ -266,6 +426,8 @@ def main_menu_kb() -> InlineKeyboardMarkup:
              btn("📎 ارسال فایل", "mode:file", "success")],
             [btn("🤖 مدل‌های من", "models", "primary"),
              btn("👑 پنل مدیریت", "admin", "success")],
+            [btn("📁 پروژه‌های من", "projects", "success"),
+             btn("📊 آمار مصرف", "stats", "primary")],
             [btn("🧹 پاک‌کردن حافظه", "clear", "danger"),
              btn("ℹ️ راهنما", "help", "primary")],
         ]
@@ -278,6 +440,18 @@ def back_kb(target: str = "menu", label: str = "🏠 منوی اصلی") -> Inli
 
 def cancel_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[btn("❌ لغو درخواست", "cancel", "danger")]])
+
+
+def quick_kb(project_id: int | None = None) -> InlineKeyboardMarkup:
+    """دکمه‌های سریع زیر هر پاسخ: ادامه، توضیح ساده، ساده‌تر کردن کد."""
+    ref = project_id or 0
+    return InlineKeyboardMarkup(
+        [
+            [btn("▶️ ادامه بده", f"quick:continue:{ref}", "success"),
+             btn("📖 توضیح بده", f"quick:explain:{ref}", "primary"),
+             btn("🪶 ساده‌ترش کن", f"quick:simplify:{ref}", "primary")],
+        ]
+    )
 
 
 def welcome_text() -> str:
@@ -378,7 +552,8 @@ def friendly_http_error(status: int, body: str) -> str:
     return f"خطای {status}: {hint}" + (f"\nجزئیات سرویس: {detail}" if detail else "")
 
 
-async def call_ai(model, messages: list[dict], max_tokens: int = 8192) -> str:
+async def call_ai(model, messages: list[dict], max_tokens: int = 8192,
+                  usage_out: dict | None = None) -> str:
     url = f"{normalize_base_url(model['base_url'])}/chat/completions"
     payload = {
         "model": model["model_id"],
@@ -419,6 +594,8 @@ async def call_ai(model, messages: list[dict], max_tokens: int = 8192) -> str:
                 )
             if not str(content).strip():
                 raise AIError("مدل پاسخ خالی برگرداند؛ دوباره تلاش کن یا مدل دیگری انتخاب کن.")
+            if usage_out is not None:
+                usage_out.update(parse_usage(data))
             return str(content).strip()
         except httpx.TimeoutException:
             raise AIError("پاسخ مدل خیلی طول کشید و زمان تمام شد؛ دوباره تلاش کن.")
@@ -433,15 +610,20 @@ async def call_ai(model, messages: list[dict], max_tokens: int = 8192) -> str:
 async def test_model_connection(model) -> tuple[bool, str]:
     """تست واقعی مدل با یک درخواست کوچک. خروجی: (موفق؟، پیام)"""
     started = time.time()
+    usage: dict = {}
     try:
         answer = await call_ai(
             model,
             [{"role": "user", "content": "فقط بنویس: OK"}],
             max_tokens=512,
+            usage_out=usage,
         )
         elapsed = time.time() - started
+        record_usage(model, "test", True, usage, int(elapsed * 1000))
         return True, f"✅ مدل سالم است و پاسخ داد ({elapsed:.1f} ثانیه)\nپاسخ تست: {answer[:100]}"
     except AIError as exc:
+        record_usage(model, "test", False, usage,
+                     int((time.time() - started) * 1000))
         return False, f"❌ تست مدل ناموفق بود.\n{exc}"
 
 
@@ -463,6 +645,7 @@ async def transcribe_audio(model, filename: str, data: bytes) -> str | None:
                 files={"file": (filename, data)},
             )
         if resp.status_code == 200:
+            record_usage(model, "voice", True)
             return (resp.json().get("text") or "").strip() or None
     except (httpx.HTTPError, ValueError):
         pass
@@ -859,33 +1042,49 @@ def split_text(text: str, limit: int = 3500) -> list[str]:
     return chunks or [""]
 
 
-async def deliver_answer(chat, answer: str, test_report: str) -> None:
-    """توضیحات را متنی و هر بلوک کد را به صورت فایل ارسال می‌کند."""
-    blocks = extract_code_blocks(answer)
-    explanation = CODE_BLOCK_RE.sub("📄 کد در فایل زیر ارسال شد.", answer).strip()
-    explanation = re.sub(r"\n{3,}", "\n\n", explanation)
-
-    if explanation:
-        for chunk in split_text(explanation):
-            await chat.send_message(chunk)
-
-    used_names: dict[str, int] = {}
+def code_files(blocks: list[tuple[str, str]]) -> list[dict]:
+    files, used_names = [], {}
     for lang, code in blocks:
         filename = LANG_FILES.get(lang, "code.txt")
         used_names[filename] = used_names.get(filename, 0) + 1
         if used_names[filename] > 1:
             stem, dot, ext = filename.rpartition(".")
             filename = f"{stem}_{used_names[filename]}{dot}{ext}"
+        files.append({"filename": filename, "lang": lang, "code": code})
+    return files
+
+
+async def deliver_answer(chat, answer: str, test_report: str,
+                         project_id: int | None = None) -> None:
+    """توضیحات متنی، کدها به صورت فایل و دکمه‌های سریع زیر آخرین پیام."""
+    blocks = extract_code_blocks(answer)
+    files = code_files(blocks)
+    explanation = CODE_BLOCK_RE.sub("📄 کد در فایل زیر ارسال شد.", answer).strip()
+    explanation = re.sub(r"\n{3,}", "\n\n", explanation)
+    kb = quick_kb(project_id)
+
+    chunks = split_text(explanation) if explanation else []
+    for i, chunk in enumerate(chunks):
+        last = i == len(chunks) - 1 and not files and not test_report
+        await chat.send_message(chunk, reply_markup=kb if last else None)
+
+    for i, item in enumerate(files):
+        last = i == len(files) - 1 and not test_report
         await chat.send_document(
-            document=io.BytesIO(code.encode("utf-8")),
-            filename=filename,
-            caption=f"💻 {filename} | زبان: {lang}",
+            document=io.BytesIO(item["code"].encode("utf-8")),
+            filename=item["filename"],
+            caption=f"💻 {item['filename']} | زبان: {item['lang']}",
+            reply_markup=kb if last else None,
         )
 
     if test_report:
-        for chunk in split_text(test_report):
-            await chat.send_message(chunk)
+        report_chunks = split_text(test_report)
+        for i, chunk in enumerate(report_chunks):
+            last = i == len(report_chunks) - 1
+            await chat.send_message(chunk, reply_markup=kb if last else None)
 
+    if not chunks and not files and not test_report:
+        await chat.send_message(answer[:3500], reply_markup=kb)
 
 
 async def process_ai_request(
@@ -895,6 +1094,8 @@ async def process_ai_request(
     mode: str,
     image_data_uri: str | None = None,
     pre_test_report: str = "",
+    project_title: str | None = None,
+    history_prompt: str | None = None,
 ) -> None:
     """خط لوله اصلی: فکر کردن ← پاسخ مدل ← تست کد ← رفع خودکار باگ ← ارسال"""
     chat = update.effective_chat
@@ -950,8 +1151,21 @@ async def process_ai_request(
             + [{"role": "user", "content": user_content}]
         )
 
+        async def ask(msgs: list[dict], kind: str) -> str:
+            usage: dict = {}
+            started = time.time()
+            try:
+                result = await call_ai(model, msgs, usage_out=usage)
+            except AIError:
+                record_usage(model, kind, False, usage,
+                             int((time.time() - started) * 1000))
+                raise
+            record_usage(model, kind, True, usage,
+                         int((time.time() - started) * 1000))
+            return result
+
         state["phase"] = f"نوشتن پاسخ با مدل {model['name']}"
-        answer = await call_ai(model, messages)
+        answer = await ask(messages, "chat")
 
         # تست خودکار کد و رفع خودکار باگ (حداکثر ۲ بار)
         for attempt in range(3):
@@ -972,7 +1186,7 @@ async def process_ai_request(
                     "باگ را اصلاح کن و پاسخ کامل را دوباره بده؛ "
                     "کد اصلاح‌شده حتماً داخل بلوک کد با نام زبان باشد."},
             ]
-            answer = await call_ai(model, fix_messages)
+            answer = await ask(fix_messages, "fix")
         return answer
 
     task = asyncio.create_task(work())
@@ -1017,9 +1231,18 @@ async def process_ai_request(
         pass
 
     bump_stat("total_requests")
-    save_history(user_id, "user", user_prompt)
+    save_history(user_id, "user", history_prompt or user_prompt)
     save_history(user_id, "assistant", answer)
-    await deliver_answer(chat, answer, state.get("test_report", ""))
+    context.user_data["last_answer"] = answer
+    context.user_data["last_mode"] = mode
+    title = project_title or make_project_title(history_prompt or user_prompt, mode)
+    context.user_data["last_title"] = title
+    project_id = save_project(
+        title, mode, history_prompt or user_prompt, answer,
+        code_files(extract_code_blocks(answer)),
+        state.get("test_report", ""), model["name"],
+    )
+    await deliver_answer(chat, answer, state.get("test_report", ""), project_id)
 
 
 # ============================================================
@@ -1063,6 +1286,8 @@ def admin_kb() -> InlineKeyboardMarkup:
              btn("📋 لیست مدل‌ها", "models", "primary")],
             [btn("🧪 تست مدل فعال", "model:test_active", "primary"),
              btn("🗑 حذف مدل", "model:delete_list", "danger")],
+            [btn("📊 آمار مصرف مدل‌ها", "stats", "success"),
+             btn("📁 پروژه‌های من", "projects", "primary")],
             [btn("🏠 منوی اصلی", "menu", "primary")],
         ]
     )
@@ -1085,6 +1310,11 @@ def models_kb(action: str = "view") -> InlineKeyboardMarkup:
 
 
 def model_detail_text(model) -> str:
+    usage = model_usage(model)
+    usage_line = (
+        f"📊 مصرف: {fmt_number(usage['req'])} درخواست،"
+        f" {fmt_number(usage['tokens'])} توکن\n"
+    )
     return (
         f"🤖 {model['name']}\n"
         "━━━━━━━━━━━━━━\n"
@@ -1093,6 +1323,7 @@ def model_detail_text(model) -> str:
         f"🌐 آدرس API:\n{model['base_url']}\n"
         f"🔑 کلید API: {mask_key(model['api_key'])}\n"
         f"📅 تاریخ افزودن: {model['created_at']}\n"
+        + usage_line +
         f"وضعیت: {'✅ مدل فعال' if model['is_active'] else '▫️ غیرفعال'}"
     )
 
@@ -1170,6 +1401,89 @@ async def finish_add_model(update: Update, context: ContextTypes.DEFAULT_TYPE,
         await chat.send_message(text, reply_markup=model_detail_kb(model_id))
 
 
+def fmt_number(value: int) -> str:
+    return f"{int(value or 0):,}".replace(",", "٬")
+
+
+def stats_text() -> str:
+    summary = usage_summary()
+    total, today = summary["total"], summary["today"]
+    lines = [
+        "📊 آمار مصرف مدل‌ها",
+        "━━━━━━━━━━━━━━",
+        f"💬 کل درخواست‌ها: {fmt_number(total['req'])}"
+        f" (موفق: {fmt_number(total['ok'])}، ناموفق: {fmt_number(total['req'] - total['ok'])})",
+        f"🔢 کل توکن‌ها: {fmt_number(total['tokens'])}"
+        f" (ورودی: {fmt_number(total['pt'])}، خروجی: {fmt_number(total['ct'])})",
+        f"📅 امروز: {fmt_number(today['req'])} درخواست،"
+        f" {fmt_number(today['tokens'])} توکن",
+        "",
+    ]
+    if summary["per_model"]:
+        lines.append("🤖 مصرف هر مدل:")
+        for row in summary["per_model"]:
+            tokens = (f"{fmt_number(row['tokens'])} توکن"
+                      if row["tokens"] else "توکن ثبت نشده")
+            lines.append(
+                f"• {row['model_name']} ({row['model_code']}):"
+                f" {fmt_number(row['req'])} درخواست، {tokens}"
+                f" | آخرین استفاده: {row['last_used'] or '—'}"
+            )
+    else:
+        lines.append("هنوز درخواستی ثبت نشده است؛ آمار از این نسخه به بعد ثبت می‌شود.")
+    lines.append("\nℹ️ بعضی سرویس‌ها تعداد توکن را گزارش نمی‌کنند؛"
+                 " در آن صورت فقط تعداد درخواست شمرده می‌شود.")
+    return "\n".join(lines)
+
+
+def projects_text() -> str:
+    projects = list_projects()
+    if not projects:
+        return ("📁 پروژه‌های من\n━━━━━━━━━━━━━━\n"
+                "هنوز پروژه‌ای ذخیره نشده است.\n"
+                "هر کدی که برایت بنویسم، خودکار اینجا ذخیره می‌شود.")
+    return ("📁 پروژه‌های من\n━━━━━━━━━━━━━━\n"
+            f"{len(projects)} پروژه آخر تو اینجاست؛ روی هرکدام بزن تا دانلودش کنی 👇")
+
+
+def projects_kb() -> InlineKeyboardMarkup:
+    rows = []
+    for project in list_projects():
+        rows.append([btn(f"📄 {project['title'][:40]}",
+                         f"project:view:{project['id']}", "primary")])
+    rows.append([btn("🏠 منوی اصلی", "menu", "success")])
+    return InlineKeyboardMarkup(rows)
+
+
+def project_detail_text(project) -> str:
+    files = project_files(project)
+    file_lines = "\n".join(
+        f"• {item.get('filename')} ({item.get('lang')})" for item in files)
+    return (
+        f"📁 {project['title']}\n"
+        "━━━━━━━━━━━━━━\n"
+        f"📅 تاریخ: {project['created_at']}\n"
+        f"🤖 مدل: {project['model_name'] or '—'}\n"
+        f"🧩 حالت: {MODE_TITLES.get(project['mode'], project['mode'])}\n\n"
+        f"📄 فایل‌ها:\n{file_lines}"
+    )
+
+
+def project_detail_kb(project_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [btn("📥 دانلود فایل‌ها", f"project:download:{project_id}", "success"),
+             btn("🗜 دانلود زیپ", f"project:zip:{project_id}", "primary")],
+            [btn("▶️ ادامه بده", f"quick:continue:{project_id}", "success"),
+             btn("📖 توضیح بده", f"quick:explain:{project_id}", "primary"),
+             btn("🪶 ساده‌ترش کن", f"quick:simplify:{project_id}", "primary")],
+            [btn("🗑 حذف پروژه", f"project:delete:{project_id}", "danger"),
+             btn("📁 همه پروژه‌ها", "projects", "primary")],
+            [btn("🏠 منوی اصلی", "menu", "primary")],
+        ]
+    )
+
+
 HELP_TEXT = (
     "ℹ️ راهنمای LOGIX AI\n"
     "━━━━━━━━━━━━━━\n"
@@ -1182,6 +1496,10 @@ HELP_TEXT = (
     "عکس و هر فایل دیگری.\n\n"
     "👑 پنل مدیریت: مدل‌های هوش مصنوعی خودت را با کلید API از سایت‌های مختلف "
     "اضافه، تست، فعال یا حذف کن.\n\n"
+    "📁 پروژه‌های من: هر کدی که ساخته شود خودکار ذخیره می‌شود و می‌توانی "
+    "دوباره فایل یا زیپ آن را دانلود کنی.\n\n"
+    "📊 آمار مصرف: تعداد درخواست و توکن مصرفی هر مدل را نشان می‌دهد.\n\n"
+    "▶️ زیر هر پاسخ دکمه‌های «ادامه بده»، «توضیح بده» و «ساده‌ترش کن» هست.\n\n"
     "❌ هنگام فکر کردن ربات، با دکمه قرمز می‌توانی درخواست را لغو کنی."
 )
 
@@ -1330,6 +1648,119 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                         [[btn("🗑 بله، حذف کن", f"model:delete_confirm:{model_id}", "danger"),
                           btn("↩️ نه، برگرد", f"model:view:{model_id}", "success")]]
                     ),
+                )
+
+        elif data == "stats":
+            context.user_data.pop("flow", None)
+            await query.edit_message_text(
+                stats_text(),
+                reply_markup=InlineKeyboardMarkup(
+                    [[btn("👑 پنل مدیریت", "admin", "primary"),
+                      btn("🏠 منوی اصلی", "menu", "success")]]),
+            )
+
+        elif data == "projects":
+            context.user_data.pop("flow", None)
+            await query.edit_message_text(projects_text(), reply_markup=projects_kb())
+
+        elif data.startswith("project:view:"):
+            project = get_project(int(data.rsplit(":", 1)[1]))
+            if project:
+                await query.edit_message_text(
+                    project_detail_text(project),
+                    reply_markup=project_detail_kb(project["id"]))
+            else:
+                await query.edit_message_text(
+                    "⚠️ این پروژه پیدا نشد.", reply_markup=projects_kb())
+
+        elif data.startswith("project:download:"):
+            project = get_project(int(data.rsplit(":", 1)[1]))
+            if not project:
+                await query.edit_message_text(
+                    "⚠️ این پروژه پیدا نشد.", reply_markup=projects_kb())
+            else:
+                for item in project_files(project):
+                    await query.message.chat.send_document(
+                        document=io.BytesIO((item.get("code") or "").encode("utf-8")),
+                        filename=item.get("filename") or "code.txt",
+                        caption=f"💻 {item.get('filename')} | {project['title'][:60]}",
+                    )
+
+        elif data.startswith("project:zip:"):
+            project = get_project(int(data.rsplit(":", 1)[1]))
+            if not project:
+                await query.edit_message_text(
+                    "⚠️ این پروژه پیدا نشد.", reply_markup=projects_kb())
+            else:
+                await query.message.chat.send_document(
+                    document=io.BytesIO(make_project_zip(project)),
+                    filename=f"logix-project-{project['id']}.zip",
+                    caption=f"🗜 {project['title'][:80]}",
+                )
+
+        elif data.startswith("project:delete_confirm:"):
+            project_id = int(data.rsplit(":", 1)[1])
+            project = get_project(project_id)
+            title = project["title"] if project else ""
+            delete_project(project_id)
+            await query.edit_message_text(
+                f"🗑 پروژه «{title}» حذف شد.", reply_markup=projects_kb())
+
+        elif data.startswith("project:delete:"):
+            project = get_project(int(data.rsplit(":", 1)[1]))
+            if not project:
+                await query.edit_message_text(
+                    "⚠️ این پروژه پیدا نشد.", reply_markup=projects_kb())
+            else:
+                await query.edit_message_text(
+                    f"⚠️ مطمئنی پروژه «{project['title']}» حذف شود؟",
+                    reply_markup=InlineKeyboardMarkup(
+                        [[btn("🗑 بله، حذف کن",
+                              f"project:delete_confirm:{project['id']}", "danger"),
+                          btn("↩️ نه، برگرد",
+                              f"project:view:{project['id']}", "success")]]
+                    ),
+                )
+
+        elif data.startswith("quick:"):
+            _q, action, ref = data.split(":", 2)
+            project = get_project(int(ref)) if ref.isdigit() and int(ref) else None
+            prev_answer = (project["answer"] if project
+                           else context.user_data.get("last_answer", ""))
+            base_title = (project["title"] if project
+                          else context.user_data.get("last_title", "پروژه"))
+            if not prev_answer:
+                await query.message.chat.send_message(
+                    "⚠️ پاسخ قبلی پیدا نشد؛ درخواستت را دوباره بنویس.",
+                    reply_markup=back_kb())
+            else:
+                quick_prompts = {
+                    "continue": (
+                        "▶️ ادامه بده", "write",
+                        "ادامه همان پاسخ قبلی را بده. اگر کد ناقص بود کاملش کن و "
+                        "نسخه کامل و نهایی کد را داخل بلوک کد بده؛ بخش‌های قبلی را تکرار نکن."),
+                    "explain": (
+                        "📖 توضیح بده", "chat",
+                        "پاسخ و کد قبلی را به زبان خیلی ساده و قدم‌به‌قدم برای یک "
+                        "مبتدی توضیح بده؛ هر بخش کد چه کاری می‌کند و چطور اجراش کنم. "
+                        "کد جدید ننویس مگر برای مثال کوتاه لازم باشد."),
+                    "simplify": (
+                        "🪶 ساده‌ترش کن", "write",
+                        "همان کد قبلی را ساده‌تر و کوتاه‌تر بازنویسی کن، بدون حذف "
+                        "قابلیت اصلی. نسخه کامل کد ساده‌شده را داخل بلوک کد بده و "
+                        "کوتاه بگو چه چیزی ساده شد."),
+                }
+                label, mode, instruction = quick_prompts.get(
+                    action, quick_prompts["continue"])
+                context.user_data["mode"] = mode
+                suffix = {"continue": " (ادامه)", "explain": " (توضیح)",
+                          "simplify": " (نسخه ساده)"}[action]
+                await process_ai_request(
+                    update, context,
+                    f"{instruction}\n\n--- پاسخ قبلی ---\n{prev_answer[:12000]}",
+                    mode,
+                    project_title=(base_title + suffix)[:60],
+                    history_prompt=f"{label}: {base_title}",
                 )
 
         elif data == "clear":
