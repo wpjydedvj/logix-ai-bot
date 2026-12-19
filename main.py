@@ -925,7 +925,6 @@ def features_text() -> str:
         "⏰ یادآوری‌ها\n"
         "🎙️ پاسخ صوتی فارسی\n"
         "📄 خروجی PDF آخرین پاسخ\n"
-        "🔀 مقایسه دو مدل\n"
         "🧹 پاک‌کردن حافظه گفتگو\n\n"
         "👇 یکی را انتخاب کن"
     )
@@ -948,10 +947,7 @@ def features_kb() -> InlineKeyboardMarkup:
                     "success",
                 ),
             ],
-            [
-                btn("📄 خروجی PDF", "pdf:last", "primary"),
-                btn("🔀 مقایسه مدل‌ها", "compare", "success"),
-            ],
+            [btn("📄 خروجی PDF آخرین پاسخ", "pdf:last", "primary")],
             [btn("🧹 پاک‌کردن حافظه", "clear", "danger")],
             [btn("🏠 منوی اصلی", "menu", "primary")],
         ]
@@ -4508,38 +4504,6 @@ async def make_pdf(title: str, text: str) -> bytes:
     return bytes(pdf.output())
 
 
-async def compare_models(prompt: str) -> str:
-    """یک سؤال را هم‌زمان از دو مدل اول می‌پرسد و جواب‌ها را کنار هم می‌گذارد."""
-    models = model_order()[:2]
-    if len(models) < 2:
-        raise AIError(
-            "برای مقایسه دست‌کم دو مدل لازم است؛ از پنل مدیریت مدل دیگری اضافه کن.",
-            status=400,
-        )
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": prompt},
-    ]
-
-    async def ask(model) -> tuple[dict, str, float]:
-        started = time.time()
-        try:
-            answer = await call_ai(model, messages)
-        except Exception as exc:  # noqa: BLE001
-            answer = f"❌ خطا: {exc}"
-        return model, answer, time.time() - started
-
-    results = await asyncio.gather(*(ask(model) for model in models))
-    sections = [f"🔀 مقایسه مدل‌ها\n━━━━━━━━━━━━━━\n❓ {prompt}"]
-    for i, (model, answer, elapsed) in enumerate(results, 1):
-        sections.append(
-            f"{i}️⃣ 🤖 {model['name']} ({model['model_id']})"
-            f" · ⏱ {fa_digits(f'{elapsed:.1f}')} ثانیه\n"
-            f"{format_answer(answer)}"
-        )
-    return "\n\n━━━━━━━━━━━━━━\n\n".join(sections)
-
-
 async def reminder_loop(bot) -> None:
     """هر ۳۰ ثانیه یادآوری‌های رسیده را می‌فرستد."""
     while True:
@@ -5140,25 +5104,6 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                         features_text(), reply_markup=features_kb()
                     )
 
-        elif data == "compare":
-            if len(list_models()) < 2:
-                await query.edit_message_text(
-                    "🔀 برای مقایسه دست‌کم دو مدل لازم است؛ "
-                    "از پنل مدیریت مدل دیگری اضافه کن.",
-                    reply_markup=features_kb(),
-                )
-            else:
-                context.user_data["flow"] = {"step": "compare_prompt"}
-                names = " و ".join(m["name"] for m in model_order()[:2])
-                await query.edit_message_text(
-                    "🔀 مقایسه مدل‌ها\n━━━━━━━━━━━━━━\n"
-                    f"سؤالت را بفرست؛ هم‌زمان از «{names}» می‌پرسم و "
-                    "جواب‌ها را کنار هم نشان می‌دهم.",
-                    reply_markup=InlineKeyboardMarkup(
-                        [[btn("❌ انصراف", "features", "danger")]]
-                    ),
-                )
-
         elif data == "memories":
             context.user_data.pop("flow", None)
             await query.edit_message_text(memories_text(), reply_markup=memories_kb())
@@ -5391,23 +5336,6 @@ async def handle_flow_text(
     step = flow.get("step")
     chat = update.effective_chat
     cancel_row = InlineKeyboardMarkup([[btn("❌ انصراف", "admin", "danger")]])
-
-    if step == "compare_prompt":
-        context.user_data.pop("flow", None)
-        status = await chat.send_message("🔀 در حال پرسیدن از هر دو مدل...")
-        try:
-            result = await compare_models(text)
-        except Exception as exc:  # noqa: BLE001
-            await status.edit_text(
-                f"❌ مقایسه ناموفق بود: {exc}", reply_markup=back_kb()
-            )
-            return True
-        await status.delete()
-        for chunk in split_text(result):
-            await chat.send_message(chunk)
-        context.user_data["last_answer"] = result
-        context.user_data["last_title"] = "مقایسه مدل‌ها"
-        return True
 
     if step == "web_search":
         context.user_data.pop("flow", None)
