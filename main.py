@@ -2732,6 +2732,7 @@ def model_detail_text(model) -> str:
         f"🔑 کلید API: {mask_key(model['api_key']) if model.get('api_key') else '⚠️ خوانده نمی‌شود؛ از ویرایش مدل دوباره واردش کن'}\n"
         f"🌡️ دمای پاسخ: {model_temperature(model):g} | "
         f"🔢 حداکثر توکن پاسخ: {model_max_tokens(model)}\n"
+        f"🎨 ساخت عکس: {'✅ بله، این مدل عکس می‌سازد' if is_image_model_entry({'id': model['model_id']}) else '▫️ نه، مدل متنی است'}\n"
         f"📅 تاریخ افزودن: {model['created_at']}\n"
         + usage_line
         + f"وضعیت: {'✅ مدل فعال' if model['is_active'] else '▫️ غیرفعال'}"
@@ -4019,14 +4020,129 @@ async def web_search(query: str, limit: int = 5) -> list[dict]:
     return results
 
 
+IMAGE_MODEL_PATTERNS = (
+    "gpt-image",
+    "dall-e",
+    "dalle",
+    "flux",
+    "imagen",
+    "stable-diffusion",
+    "stable_diffusion",
+    "sdxl",
+    "sd3",
+    "midjourney",
+    "ideogram",
+    "recraft",
+    "seedream",
+    "qwen-image",
+    "nano-banana",
+    "image-generation",
+    "text-to-image",
+    "txt2img",
+    "playground-v",
+    "kandinsky",
+    "hidream",
+    "wan2",
+    "kolors",
+)
+
+
+def is_image_model_entry(entry: dict) -> bool:
+    """از روی نام و مشخصات مدل در فهرست سایت تشخیص می‌دهد عکس می‌سازد یا نه."""
+    model_id = str(entry.get("id") or "").lower()
+    if any(pattern in model_id for pattern in IMAGE_MODEL_PATTERNS):
+        return True
+    if re.search(r"(^|[-_/])image($|[-_/0-9])", model_id):
+        return True
+    architecture = entry.get("architecture") or {}
+    modality = str(architecture.get("modality") or "").lower()
+    if "image" in modality.split("->")[-1]:
+        return True
+    for key in ("output_modalities", "modalities", "capabilities", "type"):
+        value = entry.get(key)
+        text = json.dumps(value, ensure_ascii=False).lower() if value else ""
+        if "image" in text and ("output" in key or "generation" in text):
+            return True
+    return False
+
+
+async def fetch_provider_models(model) -> list[dict]:
+    """فهرست مدل‌های سایت را از مسیر /models می‌گیرد."""
+    base_url = normalize_base_url(model["base_url"])
+    async with httpx.AsyncClient(timeout=30, trust_env=False) as client:
+        resp = await client.get(f"{base_url}/models", headers=ai_headers(model))
+    if resp.status_code != 200:
+        raise AIError(
+            friendly_http_error(resp.status_code, resp.text),
+            status=resp.status_code,
+        )
+    data = resp.json()
+    items = data.get("data") if isinstance(data, dict) else data
+    return [item for item in (items or []) if isinstance(item, dict)]
+
+
+async def scan_image_models() -> tuple[list[dict], list[str]]:
+    """همه سایت‌های اضافه‌شده را می‌گردد و مدل‌های ساخت عکس را پیدا می‌کند."""
+    found: list[dict] = []
+    errors: list[str] = []
+    seen_providers = set()
+    for model in list_models():
+        provider_key = (normalize_base_url(model["base_url"]), model["api_key"])
+        if provider_key in seen_providers or not model.get("api_key"):
+            continue
+        seen_providers.add(provider_key)
+        try:
+            entries = await fetch_provider_models(model)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{model['provider']}: {exc}")
+            continue
+        for entry in entries:
+            if is_image_model_entry(entry):
+                found.append(
+                    {
+                        "image_model": str(entry.get("id")),
+                        "provider": model["provider"],
+                        "db_id": model["id"],
+                    }
+                )
+        # خود مدل‌های اضافه‌شده هم اگر تصویری باشند شناخته شوند
+        if is_image_model_entry({"id": model["model_id"]}) and not any(
+            item["image_model"] == model["model_id"] for item in found
+        ):
+            found.append(
+                {
+                    "image_model": model["model_id"],
+                    "provider": model["provider"],
+                    "db_id": model["id"],
+                }
+            )
+    return found, errors
+
+
 async def generate_image(prompt: str) -> bytes:
     """ساخت عکس با مدل تصویری سایت فعال (سازگار با OpenAI)."""
-    model = active_model()
+    image_model = get_setting("image_model").strip()
+    db_id = get_setting("image_model_db_id").strip()
+    model = get_model(int(db_id)) if db_id.isdigit() else None
+    if model is None:
+        model = active_model()
     if model is None:
         raise AIError("هنوز مدلی اضافه نشده است.", status=400)
+    if not image_model:
+        found, _errors = await scan_image_models()
+        if not found:
+            raise AIError(
+                "در سایت‌هایی که اضافه کرده‌ای مدل ساخت عکس پیدا نشد. "
+                "از پنل مدیریت ← «🎨 مدل ساخت عکس» دکمه تشخیص خودکار را بزن "
+                "تا نتیجه را ببینی.",
+                status=404,
+            )
+        image_model = found[0]["image_model"]
+        set_setting("image_model", image_model)
+        set_setting("image_model_db_id", str(found[0]["db_id"]))
+        model = get_model(found[0]["db_id"]) or model
     if not (model.get("api_key") or "").strip():
-        raise AIError("کلید API مدل فعال خوانده نمی‌شود.", status=401)
-    image_model = get_setting("image_model").strip() or "gpt-image-1"
+        raise AIError("کلید API مدل ساخت عکس خوانده نمی‌شود.", status=401)
     base_url = normalize_base_url(model["base_url"])
     async with httpx.AsyncClient(timeout=180, trust_env=False) as client:
         resp = await client.post(
@@ -4648,6 +4764,26 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             )
 
         elif data == "imagegen:model":
+            current = get_setting("image_model").strip()
+            await query.edit_message_text(
+                "🎨 مدل ساخت عکس\n━━━━━━━━━━━━━━\n"
+                + (
+                    f"مدل فعلی: {current}\n\n"
+                    if current
+                    else "هنوز مدل ساخت عکسی انتخاب نشده است.\n\n"
+                )
+                + "دکمه «🔍 تشخیص خودکار» را بزن تا خودم سایت‌هایی که اضافه "
+                "کرده‌ای را بگردم و بگویم کدام مدل‌ها عکس می‌سازند.",
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [btn("🔍 تشخیص خودکار مدل‌های عکس", "imagegen:scan", "success")],
+                        [btn("✏️ وارد کردن دستی نام مدل", "imagegen:manual", "primary")],
+                        [btn("👑 پنل مدیریت", "admin", "primary")],
+                    ]
+                ),
+            )
+
+        elif data == "imagegen:manual":
             current = get_setting("image_model").strip() or "gpt-image-1"
             context.user_data["flow"] = {"step": "image_model"}
             await query.edit_message_text(
@@ -4659,6 +4795,79 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                     [[btn("❌ انصراف", "admin", "danger")]]
                 ),
             )
+
+        elif data == "imagegen:scan":
+            await query.edit_message_text(
+                "🔍 در حال گشتن سایت‌هایت برای پیدا کردن مدل‌های ساخت عکس..."
+            )
+            found, errors = await scan_image_models()
+            context.user_data["image_candidates"] = found
+            if found:
+                rows = [
+                    [
+                        btn(
+                            f"🎨 {item['image_model']} ({item['provider']})",
+                            f"imagegen:pick:{i}",
+                            "success",
+                        )
+                    ]
+                    for i, item in enumerate(found[:20])
+                ]
+                rows.append([btn("👑 پنل مدیریت", "admin", "primary")])
+                text = (
+                    "🎨 مدل‌های ساخت عکس پیدا شد\n━━━━━━━━━━━━━━\n"
+                    + "\n".join(
+                        f"✅ {item['image_model']} — سایت {item['provider']}"
+                        for item in found[:20]
+                    )
+                    + "\n\nروی مدلی که می‌خواهی بزن تا مدل ساخت عکس ربات شود 👇"
+                )
+                await query.edit_message_text(
+                    text, reply_markup=InlineKeyboardMarkup(rows)
+                )
+            else:
+                error_text = (
+                    "\n\n⚠️ بعضی سایت‌ها فهرست مدل ندادند:\n" + "\n".join(errors[:3])
+                    if errors
+                    else ""
+                )
+                await query.edit_message_text(
+                    "🎨 مدل ساخت عکس\n━━━━━━━━━━━━━━\n"
+                    "در سایت‌هایی که اضافه کرده‌ای مدل ساخت عکسی پیدا نشد؛ "
+                    "یعنی این سایت‌ها یا مدل عکس ندارند یا فهرست مدل‌هایشان "
+                    "را نشان نمی‌دهند." + error_text,
+                    reply_markup=InlineKeyboardMarkup(
+                        [
+                            [
+                                btn(
+                                    "✏️ وارد کردن دستی نام مدل",
+                                    "imagegen:manual",
+                                    "primary",
+                                )
+                            ],
+                            [btn("👑 پنل مدیریت", "admin", "primary")],
+                        ]
+                    ),
+                )
+
+        elif data.startswith("imagegen:pick:"):
+            candidates = context.user_data.get("image_candidates") or []
+            index = _callback_id(data)
+            if index >= len(candidates):
+                await query.edit_message_text(
+                    "⚠️ این مدل دیگر در دسترس نیست؛ دوباره تشخیص خودکار را بزن.",
+                    reply_markup=admin_kb(),
+                )
+            else:
+                chosen = candidates[index]
+                set_setting("image_model", chosen["image_model"])
+                set_setting("image_model_db_id", str(chosen["db_id"]))
+                await query.edit_message_text(
+                    f"✅ مدل ساخت عکس انتخاب شد:\n🎨 {chosen['image_model']} "
+                    f"(سایت {chosen['provider']})\n\n"
+                    "حالا از منوی اصلی دکمه «🎨 ساخت عکس» را بزن و توضیحت را بفرست.",
+                    reply_markup=admin_kb(),
+                )
 
         elif data == "watchdog:toggle":
             new_value = "off" if get_setting("watchdog") != "off" else "on"
