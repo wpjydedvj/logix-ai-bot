@@ -9,6 +9,7 @@ import ast
 import asyncio
 import base64
 import hashlib
+import html
 import io
 import ipaddress
 import json
@@ -24,11 +25,12 @@ import sys
 import tempfile
 import time
 import zipfile
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import ClassVar
-from urllib.parse import urlparse
+from urllib.parse import quote_plus, unquote, urlparse
 from xml.etree import ElementTree
+from zoneinfo import ZoneInfo
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
@@ -315,6 +317,18 @@ def init_db() -> None:
                 files_json TEXT NOT NULL,
                 test_report TEXT NOT NULL DEFAULT '',
                 model_name TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                text TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS reminders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                text TEXT NOT NULL,
+                remind_at REAL NOT NULL,
+                done INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS usage_log (
@@ -878,6 +892,14 @@ def main_menu_kb() -> InlineKeyboardMarkup:
                 btn("📊 آمار مصرف", "stats", "primary"),
             ],
             [btn("🧩 قالب‌های آماده ربات", "templates", "success")],
+            [
+                btn("🌐 جستجوی وب", "websearch", "primary"),
+                btn("🎨 ساخت عکس", "imagegen", "success"),
+            ],
+            [
+                btn("🧠 حافظه من", "memories", "primary"),
+                btn("⏰ یادآوری‌ها", "reminders", "success"),
+            ],
             [
                 btn("🧹 پاک‌کردن حافظه", "clear", "danger"),
                 btn("ℹ️ راهنما", "help", "primary"),
@@ -2397,6 +2419,11 @@ async def process_ai_request(
             + f"\nحالت فعلی: {MODE_TITLES.get(mode, mode)}\n"
             + MODE_INSTRUCTIONS.get(mode, "")
         )
+        memories = list_memories()
+        if memories:
+            system += "\n\nحافظه بلندمدت کاربر (همیشه رعایت کن):\n" + "\n".join(
+                f"- {m['text']}" for m in memories
+            )
         if pre_test_report:
             system += f"\n\nنتیجه تست خودکار کد کاربر:\n{pre_test_report}"
         if image_data_uri:
@@ -2646,6 +2673,15 @@ def admin_kb() -> InlineKeyboardMarkup:
             [
                 btn("📊 آمار مصرف مدل‌ها", "stats", "success"),
                 btn("📁 پروژه‌های من", "projects", "primary"),
+            ],
+            [
+                btn(
+                    "🔔 نگهبان مدل‌ها: "
+                    + ("روشن ✅" if get_setting("watchdog") != "off" else "خاموش ⛔"),
+                    "watchdog:toggle",
+                    "success",
+                ),
+                btn("🎨 مدل ساخت عکس", "imagegen:model", "primary"),
             ],
             [btn("💾 گرفتن بکاپ دیتابیس", "backup", "success")],
             [btn("🏠 منوی اصلی", "menu", "primary")],
@@ -2972,6 +3008,7 @@ def project_detail_kb(project_id: int) -> InlineKeyboardMarkup:
                 btn("📥 دانلود فایل‌ها", f"project:download:{project_id}", "success"),
                 btn("🗜 دانلود زیپ", f"project:zip:{project_id}", "primary"),
             ],
+            [btn("✏️ ویرایش این پروژه", f"project:edit:{project_id}", "success")],
             [
                 btn("🗑 حذف پروژه", f"project:delete:{project_id}", "danger"),
                 btn("📁 همه پروژه‌ها", "projects", "primary"),
@@ -3763,8 +3800,284 @@ HELP_TEXT = (
     "🧩 قالب‌های آماده: فروشگاهی، مدیریت گروه، دانلودر، کانال، پشتیبانی، "
     "قیمت ارز، چت هوش مصنوعی، بازی و مسابقه، یادآوری، خبر، قرعه‌کشی، آموزشی، "
     "زیرمجموعه‌گیری و آب‌وهوا؛ چند سؤال دکمه‌ای جواب بده و پروژه کامل را تحویل بگیر.\n\n"
+    "🧠 حافظه بلندمدت: بگو «یادت باشه ...» تا همیشه یادش بماند؛ از دکمه "
+    "«حافظه من» می‌توانی ببینی و حذفش کنی.\n\n"
+    "⏰ یادآوری: بگو «فردا ساعت ۹ یادم بنداز سرور را چک کنم» یا "
+    "«۳۰ دقیقه دیگه یادم بنداز ...».\n\n"
+    "🌐 جستجوی وب: از دکمه جستجوی وب سؤالت را بپرس تا با اطلاعات روز و منبع جواب بدهم.\n\n"
+    "🎨 ساخت عکس: توضیح عکس را بفرست؛ اگر سایتت مدل ساخت عکس داشته باشد، عکس را می‌سازم. "
+    "نام مدل عکس را از پنل مدیریت می‌توانی تنظیم کنی.\n\n"
+    "✏️ ویرایش پروژه: روی هر پروژه ذخیره‌شده دکمه ویرایش هست؛ تغییرت را بگو تا نسخه جدیدش ساخته شود.\n\n"
+    "🔔 نگهبان مدل‌ها: ربات هر چند ساعت مدل‌ها را تست می‌کند و اگر مدلی خراب شد خبرت می‌کند.\n\n"
     "❌ هنگام فکر کردن ربات، با دکمه قرمز می‌توانی درخواست را لغو کنی."
 )
+
+
+# ============================================================
+# حافظه بلندمدت، یادآوری، جستجوی وب، ساخت عکس و نگهبان مدل‌ها
+# ============================================================
+TEHRAN_TZ = ZoneInfo("Asia/Tehran")
+
+
+def add_memory(text: str) -> int:
+    with db() as conn:
+        cur = conn.execute(
+            "INSERT INTO memories (text, created_at) VALUES (?, ?)",
+            (text.strip()[:500], datetime.now().strftime("%Y-%m-%d %H:%M")),
+        )
+        return int(cur.lastrowid)
+
+
+def list_memories() -> list[sqlite3.Row]:
+    with db() as conn:
+        return conn.execute("SELECT * FROM memories ORDER BY id").fetchall()
+
+
+def delete_memory(memory_id: int) -> None:
+    with db() as conn:
+        conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+
+
+def memories_text() -> str:
+    rows = list_memories()
+    if not rows:
+        return (
+            "🧠 حافظه بلندمدت\n━━━━━━━━━━━━━━\n"
+            "هنوز چیزی یادم نیست.\n\n"
+            "هر وقت گفتی «یادت باشه ...» آن را اینجا نگه می‌دارم و در همه "
+            "پاسخ‌ها رعایتش می‌کنم."
+        )
+    lines = "\n".join(f"{i}. {row['text']}" for i, row in enumerate(rows, 1))
+    return f"🧠 حافظه بلندمدت\n━━━━━━━━━━━━━━\n{lines}\n\nبرای حذف، روی دکمه‌اش بزن 👇"
+
+
+def memories_kb() -> InlineKeyboardMarkup:
+    rows = []
+    for i, row in enumerate(list_memories(), 1):
+        rows.append([btn(f"🗑 حذف حافظه {i}", f"memory:delete:{row['id']}", "danger")])
+    rows.append([btn("🏠 منوی اصلی", "menu", "primary")])
+    return InlineKeyboardMarkup(rows)
+
+
+def add_reminder(text: str, remind_at: float) -> int:
+    with db() as conn:
+        cur = conn.execute(
+            "INSERT INTO reminders (text, remind_at, created_at) VALUES (?, ?, ?)",
+            (
+                text.strip()[:500],
+                remind_at,
+                datetime.now().strftime("%Y-%m-%d %H:%M"),
+            ),
+        )
+        return int(cur.lastrowid)
+
+
+def list_reminders() -> list[sqlite3.Row]:
+    with db() as conn:
+        return conn.execute(
+            "SELECT * FROM reminders WHERE done = 0 ORDER BY remind_at"
+        ).fetchall()
+
+
+def delete_reminder(reminder_id: int) -> None:
+    with db() as conn:
+        conn.execute("DELETE FROM reminders WHERE id = ?", (reminder_id,))
+
+
+def reminder_when_text(remind_at: float) -> str:
+    when = datetime.fromtimestamp(remind_at, TEHRAN_TZ)
+    return fa_digits(when.strftime("%Y/%m/%d ساعت %H:%M"))
+
+
+def reminders_text() -> str:
+    rows = list_reminders()
+    if not rows:
+        return (
+            "⏰ یادآوری‌ها\n━━━━━━━━━━━━━━\n"
+            "یادآوری فعالی نداری.\n\n"
+            "مثال: «فردا ساعت ۹ یادم بنداز سرور را چک کنم» یا "
+            "«۳۰ دقیقه دیگه یادم بنداز به علی زنگ بزنم»"
+        )
+    lines = "\n".join(
+        f"{i}. {row['text']} — {reminder_when_text(row['remind_at'])}"
+        for i, row in enumerate(rows, 1)
+    )
+    return f"⏰ یادآوری‌ها\n━━━━━━━━━━━━━━\n{lines}\n\nبرای حذف، روی دکمه‌اش بزن 👇"
+
+
+def reminders_kb() -> InlineKeyboardMarkup:
+    rows = []
+    for i, row in enumerate(list_reminders(), 1):
+        rows.append(
+            [btn(f"🗑 حذف یادآوری {i}", f"reminder:delete:{row['id']}", "danger")]
+        )
+    rows.append([btn("🏠 منوی اصلی", "menu", "primary")])
+    return InlineKeyboardMarkup(rows)
+
+
+def parse_reminder(text: str) -> tuple[str, float] | None:
+    """«فردا ساعت ۹ یادم بنداز X» یا «۳۰ دقیقه دیگه یادم بنداز X» را می‌فهمد."""
+    normalized = text.translate(
+        str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+    )
+    if "یادم بنداز" not in normalized and "یادآوری کن" not in normalized:
+        return None
+    body = re.split(r"یادم بنداز|یادآوری کن", normalized, maxsplit=1)[-1]
+    body = body.strip(" :،.-")
+    now = datetime.now(TEHRAN_TZ)
+    relative = re.search(r"(\d+)\s*(دقیقه|ساعت|روز)\s*(دیگه|دیگر|بعد)", normalized)
+    if relative:
+        amount = int(relative.group(1))
+        unit = {"دقیقه": 60, "ساعت": 3600, "روز": 86400}[relative.group(2)]
+        when = now + timedelta(seconds=amount * unit)
+        return (body or "یادآوری", when.timestamp())
+    day_offset = 0
+    if "پس‌فردا" in normalized or "پس فردا" in normalized:
+        day_offset = 2
+    elif "فردا" in normalized:
+        day_offset = 1
+    hour_match = re.search(r"ساعت\s*(\d{1,2})(?:[:٫](\d{1,2}))?", normalized)
+    if hour_match:
+        hour = int(hour_match.group(1))
+        minute = int(hour_match.group(2) or 0)
+        if hour < 12 and (
+            "عصر" in normalized or "بعدازظهر" in normalized or "شب" in normalized
+        ):
+            hour += 12
+        if hour > 23 or minute > 59:
+            return None
+        when = (now + timedelta(days=day_offset)).replace(
+            hour=hour, minute=minute, second=0, microsecond=0
+        )
+        if when <= now and day_offset == 0:
+            when += timedelta(days=1)
+        return (body or "یادآوری", when.timestamp())
+    if day_offset:
+        when = (now + timedelta(days=day_offset)).replace(
+            hour=9, minute=0, second=0, microsecond=0
+        )
+        return (body or "یادآوری", when.timestamp())
+    return None
+
+
+async def web_search(query: str, limit: int = 5) -> list[dict]:
+    """جستجو در DuckDuckGo بدون نیاز به کلید API."""
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; LOGIX-AI/1.0)"}
+    async with httpx.AsyncClient(
+        timeout=20, headers=headers, trust_env=False
+    ) as client:
+        resp = await client.get(
+            "https://html.duckduckgo.com/html/?q=" + quote_plus(query)
+        )
+        resp.raise_for_status()
+        page = resp.text
+    results = []
+    pattern = re.compile(
+        r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>'
+        r'(?:.*?class="result__snippet"[^>]*>(.*?)</a>)?',
+        re.DOTALL,
+    )
+    for match in pattern.finditer(page):
+        url = html.unescape(match.group(1))
+        if "uddg=" in url:
+            url = unquote(url.split("uddg=", 1)[1].split("&", 1)[0])
+        title = re.sub(r"<[^>]+>", "", html.unescape(match.group(2))).strip()
+        snippet = re.sub(r"<[^>]+>", "", html.unescape(match.group(3) or "")).strip()
+        if title and url.startswith("http"):
+            results.append({"title": title, "url": url, "snippet": snippet})
+        if len(results) >= limit:
+            break
+    return results
+
+
+async def generate_image(prompt: str) -> bytes:
+    """ساخت عکس با مدل تصویری سایت فعال (سازگار با OpenAI)."""
+    model = active_model()
+    if model is None:
+        raise AIError("هنوز مدلی اضافه نشده است.", status=400)
+    if not (model.get("api_key") or "").strip():
+        raise AIError("کلید API مدل فعال خوانده نمی‌شود.", status=401)
+    image_model = get_setting("image_model").strip() or "gpt-image-1"
+    base_url = normalize_base_url(model["base_url"])
+    async with httpx.AsyncClient(timeout=180, trust_env=False) as client:
+        resp = await client.post(
+            f"{base_url}/images/generations",
+            headers=ai_headers(model),
+            json={"model": image_model, "prompt": prompt, "n": 1},
+        )
+    if resp.status_code != 200:
+        raise AIError(
+            friendly_http_error(resp.status_code, resp.text),
+            status=resp.status_code,
+        )
+    data = resp.json()
+    items = data.get("data") or []
+    if not items:
+        raise AIError("سایت عکسی برنگرداند.", status=502)
+    first = items[0]
+    if first.get("b64_json"):
+        return base64.b64decode(first["b64_json"])
+    if first.get("url"):
+        async with httpx.AsyncClient(timeout=60, trust_env=False) as client:
+            img = await client.get(first["url"])
+            img.raise_for_status()
+            return img.content
+    raise AIError("سایت عکسی برنگرداند.", status=502)
+
+
+async def reminder_loop(bot) -> None:
+    """هر ۳۰ ثانیه یادآوری‌های رسیده را می‌فرستد."""
+    while True:
+        try:
+            now = time.time()
+            with db() as conn:
+                due = conn.execute(
+                    "SELECT * FROM reminders WHERE done = 0 AND remind_at <= ?",
+                    (now,),
+                ).fetchall()
+                for row in due:
+                    conn.execute(
+                        "UPDATE reminders SET done = 1 WHERE id = ?", (row["id"],)
+                    )
+            for row in due:
+                await bot.send_message(ADMIN_ID, f"⏰ یادآوری:\n\n{row['text']}")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Reminder loop failed")
+        await asyncio.sleep(30)
+
+
+async def watchdog_loop(bot) -> None:
+    """هر ۶ ساعت مدل‌ها را تست می‌کند و خرابی جدید را خبر می‌دهد."""
+    await asyncio.sleep(600)
+    while True:
+        try:
+            if get_setting("watchdog") != "off":
+                for model in list_models():
+                    ok, _report = await test_model_connection(model)
+                    key = f"watchdog_ok_{model['id']}"
+                    previous = get_setting(key)
+                    set_setting(key, "1" if ok else "0")
+                    if not ok and previous != "0":
+                        await bot.send_message(
+                            ADMIN_ID,
+                            f"🔔 نگهبان مدل‌ها\n\n⚠️ مدل «{model['name']}» "
+                            f"({model['model_id']}) الان پاسخ نمی‌دهد.\n"
+                            "از پنل مدیریت تستش کن؛ تا درست شدنش ربات از "
+                            "مدل‌های دیگر استفاده می‌کند.",
+                        )
+                    elif ok and previous == "0":
+                        await bot.send_message(
+                            ADMIN_ID,
+                            f"🔔 نگهبان مدل‌ها\n\n✅ مدل «{model['name']}» "
+                            "دوباره سالم شد.",
+                        )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Watchdog loop failed")
+        await asyncio.sleep(6 * 3600)
 
 
 def _callback_id(data: str) -> int:
@@ -4252,6 +4565,102 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                     ),
                 )
 
+        elif data == "memories":
+            context.user_data.pop("flow", None)
+            await query.edit_message_text(memories_text(), reply_markup=memories_kb())
+
+        elif data.startswith("memory:delete:"):
+            delete_memory(_callback_id(data))
+            await query.edit_message_text(memories_text(), reply_markup=memories_kb())
+
+        elif data == "reminders":
+            context.user_data.pop("flow", None)
+            await query.edit_message_text(reminders_text(), reply_markup=reminders_kb())
+
+        elif data.startswith("reminder:delete:"):
+            delete_reminder(_callback_id(data))
+            await query.edit_message_text(reminders_text(), reply_markup=reminders_kb())
+
+        elif data == "websearch":
+            context.user_data["flow"] = {"step": "web_search"}
+            await query.edit_message_text(
+                "🌐 جستجوی وب\n━━━━━━━━━━━━━━\n"
+                "سؤالت را بفرست؛ اول در اینترنت جستجو می‌کنم و بعد با منبع جواب می‌دهم.\n\n"
+                "مثال: «آخرین نسخه پایتون چنده؟» یا «قیمت امروز دلار»",
+                reply_markup=InlineKeyboardMarkup(
+                    [[btn("❌ انصراف", "menu", "danger")]]
+                ),
+            )
+
+        elif data == "imagegen":
+            context.user_data["flow"] = {"step": "image_prompt"}
+            await query.edit_message_text(
+                "🎨 ساخت عکس\n━━━━━━━━━━━━━━\n"
+                "توضیح عکسی که می‌خواهی را بفرست.\n"
+                "مثال: «یک ربات بامزه که پشت کامپیوتر کد می‌نویسد، نور بنفش»\n\n"
+                "اگر سایتت مدل ساخت عکس نداشته باشد، خطا را واضح می‌گویم؛ "
+                "نام مدل عکس از پنل مدیریت قابل تنظیم است.",
+                reply_markup=InlineKeyboardMarkup(
+                    [[btn("❌ انصراف", "menu", "danger")]]
+                ),
+            )
+
+        elif data == "imagegen:model":
+            current = get_setting("image_model").strip() or "gpt-image-1"
+            context.user_data["flow"] = {"step": "image_model"}
+            await query.edit_message_text(
+                "🎨 مدل ساخت عکس\n━━━━━━━━━━━━━━\n"
+                f"مدل فعلی: {current}\n\n"
+                "نام دقیق مدل ساخت عکس سایتت را بفرست.\n"
+                "مثال: gpt-image-1 یا dall-e-3 یا flux",
+                reply_markup=InlineKeyboardMarkup(
+                    [[btn("❌ انصراف", "admin", "danger")]]
+                ),
+            )
+
+        elif data == "watchdog:toggle":
+            new_value = "off" if get_setting("watchdog") != "off" else "on"
+            set_setting("watchdog", new_value)
+            await query.edit_message_text(
+                "🔔 نگهبان مدل‌ها "
+                + (
+                    "روشن شد؛ هر ۶ ساعت مدل‌ها را تست می‌کنم و اگر مدلی خراب شد خبرت می‌کنم."
+                    if new_value == "on"
+                    else "خاموش شد؛ دیگر مدل‌ها خودکار تست نمی‌شوند."
+                )
+                + "\n\n"
+                + admin_text(),
+                reply_markup=admin_kb(),
+            )
+
+        elif data.startswith("project:edit:"):
+            project = get_project(_callback_id(data))
+            if not project:
+                await query.edit_message_text(
+                    "⚠️ این پروژه پیدا نشد.", reply_markup=back_kb()
+                )
+            else:
+                context.user_data["flow"] = {
+                    "step": "project_edit",
+                    "project_id": project["id"],
+                }
+                await query.edit_message_text(
+                    f"✏️ ویرایش پروژه «{project['title']}»\n━━━━━━━━━━━━━━\n"
+                    "بگو چه تغییری می‌خواهی؛ نسخه جدید پروژه را می‌سازم و تست می‌کنم.\n\n"
+                    "مثال: «دکمه بازگشت به همه منوها اضافه کن»",
+                    reply_markup=InlineKeyboardMarkup(
+                        [
+                            [
+                                btn(
+                                    "❌ انصراف",
+                                    f"project:view:{project['id']}",
+                                    "danger",
+                                )
+                            ]
+                        ]
+                    ),
+                )
+
         elif data == "clear":
             clear_history(update.effective_user.id)
             await query.edit_message_text(
@@ -4290,6 +4699,101 @@ async def handle_flow_text(
     step = flow.get("step")
     chat = update.effective_chat
     cancel_row = InlineKeyboardMarkup([[btn("❌ انصراف", "admin", "danger")]])
+
+    if step == "web_search":
+        context.user_data.pop("flow", None)
+        await chat.send_message("🌐 در حال جستجو در اینترنت...")
+        try:
+            results = await web_search(text)
+        except Exception as exc:  # noqa: BLE001
+            await chat.send_message(
+                f"❌ جستجو ناموفق بود: {exc}", reply_markup=back_kb()
+            )
+            return True
+        if not results:
+            await chat.send_message(
+                "🔍 نتیجه‌ای پیدا نشد؛ سؤال را جور دیگری بپرس.",
+                reply_markup=back_kb(),
+            )
+            return True
+        sources = "\n\n".join(
+            f"[{i}] {r['title']}\n{r['snippet']}\n{r['url']}"
+            for i, r in enumerate(results, 1)
+        )
+        prompt = (
+            f"سؤال کاربر: {text}\n\n"
+            "نتایج جستجوی وب:\n"
+            f"{sources}\n\n"
+            "با تکیه بر همین نتایج به فارسی جواب بده و در انتها منابع را "
+            "با لینکشان فهرست کن. اگر نتایج جواب قطعی نمی‌دهند، صادقانه بگو."
+        )
+        await process_ai_request(update, context, prompt, "chat", history_prompt=text)
+        return True
+
+    if step == "image_prompt":
+        context.user_data.pop("flow", None)
+        status = await chat.send_message("🎨 در حال ساخت عکس...")
+        try:
+            image = await generate_image(text)
+        except Exception as exc:  # noqa: BLE001
+            await status.edit_text(
+                f"❌ ساخت عکس ناموفق بود.\n{exc}\n\n"
+                "اگر سایتت مدل ساخت عکس دارد، نام دقیقش را از پنل مدیریت "
+                "← «🎨 مدل ساخت عکس» تنظیم کن.",
+                reply_markup=back_kb(),
+            )
+            return True
+        await status.delete()
+        await chat.send_photo(
+            io.BytesIO(image),
+            caption=f"🎨 {text[:900]}",
+            reply_markup=back_kb(),
+        )
+        return True
+
+    if step == "image_model":
+        value = text.strip()
+        if not value or len(value) > 200 or any(c.isspace() for c in value):
+            await chat.send_message(
+                "⚠️ نام مدل معتبر نیست؛ آن را دقیق و بدون فاصله بفرست:",
+                reply_markup=InlineKeyboardMarkup(
+                    [[btn("❌ انصراف", "admin", "danger")]]
+                ),
+            )
+            return True
+        set_setting("image_model", value)
+        context.user_data.pop("flow", None)
+        await chat.send_message(
+            f"✅ مدل ساخت عکس شد: {value}\n\n" + admin_text(),
+            reply_markup=admin_kb(),
+        )
+        return True
+
+    if step == "project_edit":
+        project_id = int(flow.get("project_id") or 0)
+        project = get_project(project_id)
+        context.user_data.pop("flow", None)
+        if not project:
+            await chat.send_message("⚠️ این پروژه پیدا نشد.", reply_markup=back_kb())
+            return True
+        prompt = (
+            f"این پروژه قبلی کاربر است با عنوان «{project['title']}»:\n\n"
+            f"درخواست اولیه:\n{project['prompt'][:3000]}\n\n"
+            f"پاسخ و کد فعلی:\n{project['answer'][:30000]}\n\n"
+            f"تغییر خواسته‌شده:\n{text}\n\n"
+            "نسخه کامل و به‌روز پروژه را با همین تغییر تحویل بده؛ "
+            "همه فایل‌ها را کامل بنویس، نه فقط بخش تغییرکرده را."
+        )
+        await process_ai_request(
+            update,
+            context,
+            prompt,
+            "write",
+            project_title=project["title"],
+            history_prompt=f"ویرایش پروژه «{project['title']}»: {text}",
+            parent_project_id=project_id,
+        )
+        return True
 
     if step == "edit_field":
         model_id = int(flow.get("model_id") or 0)
@@ -4463,6 +4967,41 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 view_text, kb = template_question_view(template_flow)
             await update.effective_message.reply_text(view_text, reply_markup=kb)
             return
+
+    memory_match = re.match(
+        r"^(?:یادت باشه|یاد بماند|به خاطر بسپار|یادداشت کن)[:،\s]*(.+)$",
+        text,
+        re.DOTALL,
+    )
+    if memory_match:
+        note = memory_match.group(1).strip()
+        if note:
+            add_memory(note)
+            await update.effective_message.reply_text(
+                f"🧠 یادم ماند:\n{note}\n\n"
+                "از دکمه «🧠 حافظه من» در منوی اصلی می‌توانی ببینیش یا حذفش کنی.",
+                reply_markup=back_kb(),
+            )
+            return
+
+    reminder = parse_reminder(text)
+    if reminder:
+        body, when = reminder
+        add_reminder(body, when)
+        await update.effective_message.reply_text(
+            f"⏰ چشم، یادآوری ثبت شد:\n{body}\n📅 {reminder_when_text(when)}",
+            reply_markup=back_kb(),
+        )
+        return
+    if "یادم بنداز" in text or "یادآوری کن" in text:
+        await update.effective_message.reply_text(
+            "⏰ زمان یادآوری را نفهمیدم. این‌طوری بگو:\n"
+            "«فردا ساعت ۹ یادم بنداز سرور را چک کنم»\n"
+            "«۳۰ دقیقه دیگه یادم بنداز به علی زنگ بزنم»\n"
+            "«امروز ساعت ۱۸ یادم بنداز بکاپ بگیرم»",
+            reply_markup=back_kb(),
+        )
+        return
 
     mode = context.user_data.get("mode", "write")
     pre_test = ""
@@ -4647,6 +5186,8 @@ async def post_init(app: Application) -> None:
         await app.bot.set_my_commands([])
     except TelegramError as exc:
         logger.warning("Could not set bot profile: %s", exc)
+    asyncio.create_task(reminder_loop(app.bot))
+    asyncio.create_task(watchdog_loop(app.bot))
     logger.info("LOGIX AI is running. Admin ID: %s", ADMIN_ID)
 
 
