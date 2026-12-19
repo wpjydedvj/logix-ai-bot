@@ -183,42 +183,87 @@ MODE_INSTRUCTIONS = {
 # ============================================================
 SECRET_KEY_PATH = BASE_DIR / ".logix_secret"
 _fernet: Fernet | None = None
+_decrypt_warned = False
 
 
-def _get_fernet() -> Fernet:
+def _derived_fernet() -> Fernet:
+    """کلید رمزنگاری پایدار از توکن ربات ساخته می‌شود.
+
+    این‌طوری اگر فایل .logix_secret حذف یا هاست عوض شود، کلیدهای API
+    باز هم خوانده می‌شوند و مدل‌ها الکی خطا نمی‌دهند.
+    """
+    material = f"logix-ai:{BOT_TOKEN}:{ADMIN_ID}".encode()
+    key = base64.urlsafe_b64encode(hashlib.sha256(material).digest())
+    return Fernet(key)
+
+
+def _legacy_fernets() -> list[Fernet]:
+    """کلیدهای قدیمی (SECRET_KEY یا فایل .logix_secret) برای خواندن کلیدهای قبلی."""
     global _fernet
     if _fernet is not None:
-        return _fernet
+        return [_fernet]
+    candidates: list[bytes] = []
     env_key = os.getenv("SECRET_KEY", "").strip()
     if env_key:
-        key = base64.urlsafe_b64encode(hashlib.sha256(env_key.encode()).digest())
-    elif SECRET_KEY_PATH.exists():
-        key = SECRET_KEY_PATH.read_bytes().strip()
-    else:
-        key = Fernet.generate_key()
-        SECRET_KEY_PATH.write_bytes(key)
+        candidates.append(
+            base64.urlsafe_b64encode(hashlib.sha256(env_key.encode()).digest())
+        )
+    for path in {
+        SECRET_KEY_PATH,
+        Path(DB_PATH).resolve().parent / ".logix_secret",
+        Path.cwd() / ".logix_secret",
+    }:
         try:
-            SECRET_KEY_PATH.chmod(0o600)
+            if path.exists():
+                candidates.append(path.read_bytes().strip())
         except OSError:
             pass
-    _fernet = Fernet(key)
-    return _fernet
+    fernets = []
+    for key in candidates:
+        try:
+            fernets.append(Fernet(key))
+        except (ValueError, TypeError):
+            continue
+    if fernets:
+        _fernet = fernets[0]
+    return fernets
 
 
 def encrypt_secret(value: str) -> str:
-    if not value or value.startswith("enc:v1:"):
+    if not value or value.startswith("enc:v2:"):
         return value
-    return "enc:v1:" + _get_fernet().encrypt(value.encode()).decode()
+    if value.startswith("enc:v1:"):
+        plain = decrypt_secret(value)
+        if not plain:
+            return value
+        value = plain
+    return "enc:v2:" + _derived_fernet().encrypt(value.encode()).decode()
 
 
 def decrypt_secret(value: str) -> str:
-    if not value or not value.startswith("enc:v1:"):
-        return value or ""
-    try:
-        return _get_fernet().decrypt(value[7:].encode()).decode()
-    except (InvalidToken, ValueError):
-        logger.warning("رمزگشایی یک کلید API ناموفق بود؛ کلید رمزنگاری عوض شده است.")
+    global _decrypt_warned
+    if not value:
         return ""
+    if value.startswith("enc:v2:"):
+        try:
+            return _derived_fernet().decrypt(value[7:].encode()).decode()
+        except (InvalidToken, ValueError):
+            pass
+    elif value.startswith("enc:v1:"):
+        for fernet in _legacy_fernets():
+            try:
+                return fernet.decrypt(value[7:].encode()).decode()
+            except (InvalidToken, ValueError):
+                continue
+    else:
+        return value
+    if not _decrypt_warned:
+        _decrypt_warned = True
+        logger.warning(
+            "کلید API یک مدل خوانده نشد؛ از پنل مدیریت، ویرایش مدل، "
+            "کلید آن مدل را دوباره وارد کن."
+        )
+    return ""
 
 
 def db() -> sqlite3.Connection:
@@ -305,13 +350,26 @@ def init_db() -> None:
             conn.execute(
                 "ALTER TABLE models ADD COLUMN max_tokens INTEGER NOT NULL DEFAULT 8192"
             )
-        # کلیدهای API قدیمی که متن ساده بودند رمزنگاری می‌شوند
-        for row in conn.execute(
-            "SELECT id, api_key FROM models WHERE api_key NOT LIKE 'enc:v1:%'"
-        ).fetchall():
-            conn.execute(
-                "UPDATE models SET api_key = ? WHERE id = ?",
-                (encrypt_secret(row[1]), row[0]),
+        # کلیدهای API به قالب پایدار جدید منتقل می‌شوند تا با حذف فایل
+        # .logix_secret یا جابه‌جایی هاست، مدل‌ها از کار نیفتند.
+        broken_keys = 0
+        for row in conn.execute("SELECT id, api_key FROM models").fetchall():
+            stored = row[1] or ""
+            if stored.startswith("enc:v2:"):
+                continue
+            plain = decrypt_secret(stored)
+            if plain:
+                conn.execute(
+                    "UPDATE models SET api_key = ? WHERE id = ?",
+                    (encrypt_secret(plain), row[0]),
+                )
+            elif stored:
+                broken_keys += 1
+        if broken_keys:
+            logger.warning(
+                "کلید API تعداد %s مدل خوانده نمی‌شود؛ از پنل مدیریت، "
+                "ویرایش مدل، کلید آن‌ها را دوباره وارد کن.",
+                broken_keys,
             )
     try:
         Path(DB_PATH).chmod(0o600)
@@ -1139,6 +1197,12 @@ async def call_ai(
     max_tokens: int | None = None,
     usage_out: dict | None = None,
 ) -> str:
+    if not (model.get("api_key") or "").strip():
+        raise AIError(
+            "کلید API این مدل خوانده نمی‌شود؛ از پنل مدیریت ← لیست مدل‌ها ← "
+            "ویرایش مدل، کلید API را دوباره وارد کن.",
+            status=401,
+        )
     base_url = normalize_base_url(model["base_url"])
     if error := validate_base_url(base_url):
         raise AIError(error, status=400)
@@ -1240,6 +1304,12 @@ async def call_ai_stream(
     max_tokens: int | None = None,
 ) -> str:
     """پاسخ زنده (استریم)؛ اگر سرویس پارامتری را قبول نکرد، سازگار و دوباره تلاش می‌شود."""
+    if not (model.get("api_key") or "").strip():
+        raise AIError(
+            "کلید API این مدل خوانده نمی‌شود؛ از پنل مدیریت ← لیست مدل‌ها ← "
+            "ویرایش مدل، کلید API را دوباره وارد کن.",
+            status=401,
+        )
     base_url = normalize_base_url(model["base_url"])
     if error := validate_base_url(base_url):
         raise AIError(error, status=400)
@@ -2542,10 +2612,18 @@ def admin_text() -> str:
     db_size = (
         human_size(Path(DB_PATH).stat().st_size) if Path(DB_PATH).exists() else "—"
     )
+    broken = [m for m in models if not m.get("api_key")]
+    warning = (
+        f"⚠️ کلید API تعداد {len(broken)} مدل خوانده نمی‌شود؛ "
+        "از لیست مدل‌ها، ویرایش مدل، کلیدشان را دوباره وارد کن.\n\n"
+        if broken
+        else ""
+    )
     return (
         "👑 پنل مدیریت LOGIX AI\n"
         "━━━━━━━━━━━━━━\n"
-        f"🤖 مدل فعال: {model['name'] if model else '—'}\n"
+        + warning
+        + f"🤖 مدل فعال: {model['name'] if model else '—'}\n"
         f"📦 تعداد مدل‌ها: {len(models)} | 📁 پروژه‌ها: {len(list_projects(1000))}\n"
         f"💬 درخواست‌های انجام‌شده: {get_stat('total_requests')}\n"
         f"💾 حجم دیتابیس: {db_size} | آخرین بکاپ: {get_setting('last_backup') or '—'}\n"
@@ -2616,7 +2694,7 @@ def model_detail_text(model) -> str:
         f"🏢 سرویس: {model['provider']}\n"
         f"🧩 نام مدل: {model['model_id']}\n"
         f"🌐 آدرس API:\n{model['base_url']}\n"
-        f"🔑 کلید API: {mask_key(model['api_key'])}\n"
+        f"🔑 کلید API: {mask_key(model['api_key']) if model.get('api_key') else '⚠️ خوانده نمی‌شود؛ از ویرایش مدل دوباره واردش کن'}\n"
         f"🌡️ دمای پاسخ: {model_temperature(model):g} | "
         f"🔢 حداکثر توکن پاسخ: {model_max_tokens(model)}\n"
         f"📅 تاریخ افزودن: {model['created_at']}\n"
