@@ -153,6 +153,9 @@ SYSTEM_PROMPT = """تو LOGIX AI هستی؛ یک مهندس نرم‌افزار 
 - از مارک‌داون استفاده نکن: نه **پررنگ**، نه # عنوان، نه [متن](لینک)؛ متن ساده تلگرامی با ایموجی بنویس.
 - عددها را با جداکننده هزارگان و مرتب بنویس، مثال: ۲۸۷,۵۰۰ تومان.
 - پاسخ کوتاه و ساده (مثل سلام یا یک سؤال کوچک) را بی‌جهت بزرگ و بخش‌بندی نکن؛ قالب کامل برای پاسخ‌های اطلاعاتی و چندبخشی است.
+- قبل از پاسخ، درخواست را دقیق بفهم و اگر چند بخش دارد همه را جواب بده.
+- عدد، قیمت و تاریخ را حدس نزن؛ اگر مطمئن نیستی واضح بگو.
+- فارسی روان و ساده بنویس و از تکرار و حرف اضافه پرهیز کن.
 """
 
 PROVIDERS = {
@@ -315,6 +318,11 @@ def init_db() -> None:
                 role TEXT NOT NULL,
                 content TEXT NOT NULL,
                 created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS answer_cache (
+                cache_key TEXT PRIMARY KEY,
+                answer TEXT NOT NULL,
+                created_at REAL NOT NULL
             );
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
@@ -2486,6 +2494,9 @@ async def process_ai_request(
             + f"\nحالت فعلی: {MODE_TITLES.get(mode, mode)}\n"
             + MODE_INSTRUCTIONS.get(mode, "")
         )
+        summary = get_setting("chat_summary")
+        if summary:
+            system += f"\n\nخلاصه گفتگوهای قبلی:\n{summary}"
         memories = list_memories()
         if memories:
             system += "\n\nحافظه بلندمدت کاربر (همیشه رعایت کن):\n" + "\n".join(
@@ -2575,7 +2586,18 @@ async def process_ai_request(
             detail = "\n".join(f"• {name}: {err}" for name, err in errors)
             raise AIError(f"همه مدل‌ها خطا دادند:\n{detail}")
 
-        answer = await ask(messages, "chat")
+        cacheable = (
+            mode == "chat"
+            and not image_data_uri
+            and not pre_test_report
+            and len(user_prompt) < 500
+        )
+        key = cache_key(mode, user_prompt) if cacheable else ""
+        answer = cache_get(key) if key else ""
+        if answer:
+            state["phase"] = "⚡ پاسخ آماده از حافظه سریع"
+        else:
+            answer = await ask(messages, "chat")
 
         # تست خودکار کد و رفع خودکار باگ (حداکثر ۲ بار)
         for attempt in range(3):
@@ -2668,6 +2690,9 @@ async def process_ai_request(
         used_model["name"],
         parent_id=parent_project_id,
     )
+    if mode == "chat" and len(history_prompt or user_prompt) < 500:
+        cache_put(cache_key(mode, history_prompt or user_prompt), answer)
+    asyncio.create_task(summarize_history(user_id))
     await deliver_answer(
         chat,
         answer,
@@ -2752,6 +2777,15 @@ def admin_kb() -> InlineKeyboardMarkup:
             [
                 btn("💾 گرفتن بکاپ", "backup", "success"),
                 btn("📥 افزودن بکاپ", "backup:restore_start", "primary"),
+            ],
+            [
+                btn("🩺 سلامت ربات", "health", "primary"),
+                btn(
+                    "💾 بکاپ خودکار: "
+                    + ("روشن ✅" if get_setting("auto_backup") == "on" else "خاموش"),
+                    "autobackup:toggle",
+                    "success",
+                ),
             ],
             [btn("🏠 منوی اصلی", "menu", "primary")],
         ]
@@ -3332,6 +3366,120 @@ TEMPLATES = {
                 "هشدار قیمت",
                 "کاربر بتواند هشدار قیمت بگذارد؟",
                 ["✅ بله", "❌ نه"],
+            ),
+        ],
+    },
+    "booking": {
+        "title": "🗓️ ربات رزرو و نوبت‌دهی",
+        "desc": "رزرو نوبت با تقویم و یادآوری خودکار",
+        "features": (
+            "نمایش روزها و ساعت‌های خالی با دکمه شیشه‌ای، رزرو و لغو نوبت، "
+            "یادآوری خودکار قبل از نوبت، پنل مدیریت نوبت‌ها و تعطیلی روزها، "
+            "جلوگیری از رزرو تکراری یک ساعت، دیتابیس SQLite خودکار"
+        ),
+        "questions": [
+            ("name", "اسم ربات", "اسم ربات نوبت‌دهی چیست؟ همان را بنویس و بفرست.", None),
+            (
+                "service",
+                "نوع خدمت",
+                "نوبت برای چه خدمتی است؟",
+                ["✂️ آرایشگاه و زیبایی", "🏥 مطب و مشاوره", "🏋️ باشگاه و کلاس"],
+            ),
+            (
+                "slot",
+                "مدت هر نوبت",
+                "هر نوبت چقدر طول بکشد؟",
+                ["⏱ ۳۰ دقیقه", "⏱ ۱ ساعت", "⏱ ۲ ساعت"],
+            ),
+            (
+                "remind",
+                "یادآوری",
+                "قبل از نوبت یادآوری بفرستد؟",
+                ["✅ بله، یک روز قبل", "✅ بله، یک ساعت قبل", "❌ نه"],
+            ),
+        ],
+    },
+    "poll": {
+        "title": "🗳️ ربات نظرسنجی و رأی‌گیری",
+        "desc": "نظرسنجی با نتیجه زنده و نمودار متنی",
+        "features": (
+            "ساخت نظرسنجی با چند گزینه، رأی با دکمه شیشه‌ای، نتیجه زنده با "
+            "نمودار متنی و درصد، جلوگیری از رأی تکراری، نظرسنجی ناشناس، "
+            "پایان خودکار در زمان مشخص، دیتابیس SQLite خودکار"
+        ),
+        "questions": [
+            ("name", "اسم ربات", "اسم ربات نظرسنجی چیست؟ همان را بنویس و بفرست.", None),
+            (
+                "who",
+                "چه کسی نظرسنجی بسازد",
+                "چه کسی بتواند نظرسنجی بسازد؟",
+                ["👑 فقط مدیر", "👥 همه کاربران"],
+            ),
+            (
+                "anon",
+                "ناشناس بودن",
+                "رأی‌ها ناشناس باشند؟",
+                ["🕶️ بله، ناشناس", "👀 نه، با اسم"],
+            ),
+            (
+                "multi",
+                "چند انتخابی",
+                "کاربر چند گزینه بتواند انتخاب کند؟",
+                ["1️⃣ فقط یک گزینه", "🔢 چند گزینه"],
+            ),
+        ],
+    },
+    "assistant": {
+        "title": "🤖 ربات دستیار شخصی",
+        "desc": "یادآوری، لیست کارها و یادداشت شخصی",
+        "features": (
+            "لیست کارهای روزانه با تیک انجام، یادآوری فارسی، یادداشت شخصی با "
+            "جستجو، پیام صبحگاهی با برنامه روز، آمار انجام کارها، "
+            "دیتابیس SQLite خودکار"
+        ),
+        "questions": [
+            ("name", "اسم ربات", "اسم دستیار شخصی چیست؟ همان را بنویس و بفرست.", None),
+            (
+                "morning",
+                "پیام صبحگاهی",
+                "هر روز صبح برنامه روز را بفرستد؟",
+                ["🌅 بله، ساعت ۸ صبح", "❌ نه"],
+            ),
+            (
+                "voice",
+                "ورودی صوتی",
+                "ویس هم قبول کند؟",
+                ["🎙️ بله", "⌨️ نه، فقط متن"],
+            ),
+        ],
+    },
+    "shop_channel": {
+        "title": "🛍️ ربات فروش کانالی",
+        "desc": "فروش محصول داخل کانال تلگرام با پرداخت کارت‌به‌کارت",
+        "features": (
+            "پست خودکار محصول در کانال با دکمه خرید، سبد خرید، پرداخت "
+            "کارت‌به‌کارت با ارسال رسید و تأیید مدیر، کد رهگیری سفارش، "
+            "موجودی انبار، آمار فروش، دیتابیس SQLite خودکار"
+        ),
+        "questions": [
+            ("name", "اسم فروشگاه", "اسم فروشگاه چیست؟ همان را بنویس و بفرست.", None),
+            (
+                "product",
+                "نوع محصول",
+                "چه چیزی می‌فروشی؟",
+                ["👕 پوشاک و کالا", "💾 فایل و دوره", "🍔 خوراکی"],
+            ),
+            (
+                "pay",
+                "روش پرداخت",
+                "پرداخت چطور باشد؟",
+                ["💳 کارت‌به‌کارت با رسید", "🔗 لینک پرداخت"],
+            ),
+            (
+                "ship",
+                "ارسال",
+                "ارسال محصول چطور است؟",
+                ["📦 پست", "🛵 پیک شهری", "📥 دانلود فایل"],
             ),
         ],
     },
@@ -4085,9 +4233,12 @@ HELP_TEXT = (
     "🗂 ادامه و ساده‌کردن هر پروژه به صورت نسخه جدید زیر همان پروژه ذخیره می‌شود.\n\n"
     "💾 از پنل مدیریت می‌توانی بکاپ دیتابیس بگیری؛ برای بازگردانی، همان فایل "
     "بکاپ را برای ربات بفرست.\n\n"
-    "🧩 قالب‌های آماده: فروشگاهی، مدیریت گروه، دانلودر، کانال، پشتیبانی، "
-    "قیمت ارز، چت هوش مصنوعی، بازی و مسابقه، یادآوری، خبر، قرعه‌کشی، آموزشی، "
-    "زیرمجموعه‌گیری و آب‌وهوا؛ چند سؤال دکمه‌ای جواب بده و پروژه کامل را تحویل بگیر.\n\n"
+    "✨ قابلیت‌ها: قالب‌های آماده، جستجوی وب، ساخت عکس، یادآوری‌ها، "
+    "پاسخ صوتی فارسی، خروجی PDF و پاک‌کردن حافظه در بخش قابلیت‌ها هستند.\n\n"
+    "🧩 قالب‌های آماده: ۲۴ قالب آماده ربات؛ چند سؤال دکمه‌ای جواب بده و "
+    "پروژه کامل را تحویل بگیر.\n\n"
+    "🎙️ پاسخ صوتی: از قابلیت‌ها روشنش کن تا کنار هر پاسخ ویس فارسی هم بیاید.\n\n"
+    "📄 خروجی PDF: آخرین پاسخ را از قابلیت‌ها به فایل PDF زیبا تبدیل کن.\n\n"
     "🧠 حافظه بلندمدت: بگو «یادت باشه ...» تا همیشه یادش بماند؛ از دکمه "
     "«حافظه من» می‌توانی ببینی و حذفش کنی.\n\n"
     "⏰ یادآوری: بگو «فردا ساعت ۹ یادم بنداز سرور را چک کنم» یا "
@@ -4502,6 +4653,150 @@ async def make_pdf(title: str, text: str) -> bytes:
         else:
             pdf.ln(4)
     return bytes(pdf.output())
+
+
+def cache_key(mode: str, prompt: str) -> str:
+    return hashlib.sha256(f"{mode}\n{prompt.strip()}".encode()).hexdigest()
+
+
+def cache_get(key: str, max_age: float = 6 * 3600) -> str:
+    with db() as conn:
+        row = conn.execute(
+            "SELECT answer, created_at FROM answer_cache WHERE cache_key = ?",
+            (key,),
+        ).fetchone()
+    if row and time.time() - row["created_at"] < max_age:
+        return row["answer"]
+    return ""
+
+
+def cache_put(key: str, answer: str) -> None:
+    with db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO answer_cache VALUES (?, ?, ?)",
+            (key, answer[:20000], time.time()),
+        )
+        conn.execute(
+            "DELETE FROM answer_cache WHERE created_at < ?",
+            (time.time() - 24 * 3600,),
+        )
+
+
+async def summarize_history(user_id: int) -> None:
+    """خلاصه گفتگوی قدیمی را می‌سازد تا ربات موضوع‌های قبلی را یادش بماند."""
+    try:
+        history = load_history(user_id, limit=30)
+        if len(history) < 20:
+            return
+        model = active_model()
+        if not model:
+            return
+        text = "\n".join(f"{m['role']}: {m['content'][:500]}" for m in history[:-8])
+        summary = await call_ai(
+            model,
+            [
+                {
+                    "role": "system",
+                    "content": "خلاصه‌نویس فارسی هستی؛ کوتاه و دقیق خلاصه کن.",
+                },
+                {
+                    "role": "user",
+                    "content": "این گفتگو را در حداکثر ۵ خط فارسی خلاصه کن؛ "
+                    f"موضوع‌ها، تصمیم‌ها و نکته‌های مهم کاربر را نگه دار:\n{text}",
+                },
+            ],
+        )
+        if summary.strip():
+            set_setting("chat_summary", summary.strip()[:1500])
+    except Exception:
+        logger.exception("History summary failed")
+
+
+async def fetch_page_text(url: str, limit: int = 1800) -> str:
+    """متن اصلی یک صفحه وب را برای پاسخ دقیق‌تر می‌خواند."""
+    try:
+        if not is_safe_public_url(url):
+            return ""
+        headers = {"User-Agent": "Mozilla/5.0 (compatible; LOGIX-AI/1.0)"}
+        async with httpx.AsyncClient(
+            timeout=15, headers=headers, trust_env=False, follow_redirects=True
+        ) as client:
+            resp = await client.get(url)
+            resp.raise_for_status()
+            page = resp.text[:300_000]
+        page = re.sub(
+            r"<(script|style|nav|header|footer)[^>]*>.*?</\1>",
+            " ",
+            page,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+        text = re.sub(r"<[^>]+>", " ", page)
+        text = html.unescape(re.sub(r"\s+", " ", text)).strip()
+        return text[:limit]
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def health_text() -> str:
+    models = list_models()
+    broken = [m for m in models if not m.get("api_key")]
+    uptime_min = int((time.time() - START_TIME) // 60)
+    db_size = (
+        human_size(Path(DB_PATH).stat().st_size) if Path(DB_PATH).exists() else "—"
+    )
+    with db() as conn:
+        reminders = conn.execute(
+            "SELECT COUNT(*) AS c FROM reminders WHERE done = 0"
+        ).fetchone()["c"]
+        cached = conn.execute("SELECT COUNT(*) AS c FROM answer_cache").fetchone()["c"]
+    return (
+        "🩺 سلامت ربات LOGIX AI\n"
+        "━━━━━━━━━━━━━━\n"
+        f"✅ وضعیت: روشن و سالم\n"
+        f"⏱ زمان روشن‌بودن: {fa_digits(uptime_min)} دقیقه\n"
+        f"🤖 مدل‌ها: {fa_digits(len(models))} مدل"
+        + (f" (⚠️ {fa_digits(len(broken))} کلید خوانده نمی‌شود)" if broken else " ✅")
+        + "\n"
+        f"📁 پروژه‌ها: {fa_digits(len(list_projects(1000)))}\n"
+        f"⏰ یادآوری فعال: {fa_digits(reminders)}\n"
+        f"⚡ پاسخ کش‌شده: {fa_digits(cached)}\n"
+        f"💾 دیتابیس: {db_size}\n"
+        f"💾 آخرین بکاپ: {get_setting('last_backup') or '—'}\n"
+        "🔔 نگهبان مدل‌ها: "
+        + ("روشن ✅" if get_setting("watchdog") != "off" else "خاموش ⛔")
+        + "\n💾 بکاپ خودکار هفتگی: "
+        + ("روشن ✅" if get_setting("auto_backup") == "on" else "خاموش")
+    )
+
+
+async def auto_backup_loop(bot) -> None:
+    """هر هفته خودش فایل بکاپ را برای مالک می‌فرستد."""
+    while True:
+        await asyncio.sleep(3600)
+        try:
+            if get_setting("auto_backup") != "on":
+                continue
+            last = float(get_setting("auto_backup_at") or 0)
+            if time.time() - last < 7 * 24 * 3600:
+                continue
+            data = make_backup_bytes()
+            await bot.send_document(
+                chat_id=ADMIN_ID,
+                document=io.BytesIO(data),
+                filename="logix-backup.db",
+                caption="💾 بکاپ خودکار هفتگی LOGIX AI",
+            )
+            set_setting("auto_backup_at", str(time.time()))
+            set_setting("last_backup", datetime.now().strftime("%Y-%m-%d %H:%M"))
+        except Exception:
+            logger.exception("Auto backup failed")
+
+
+def is_safe_public_url(url: str) -> bool:
+    host = (urlparse(url or "").hostname or "").lower()
+    if host in ("localhost", "127.0.0.1", "::1"):
+        return False
+    return validate_base_url(url) is None
 
 
 async def reminder_loop(bot) -> None:
@@ -5061,6 +5356,31 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                     ),
                 )
 
+        elif data == "health":
+            await query.edit_message_text(
+                health_text(),
+                reply_markup=InlineKeyboardMarkup(
+                    [[btn("👑 پنل مدیریت", "admin", "primary")]]
+                ),
+            )
+
+        elif data == "autobackup:toggle":
+            new_value = "off" if get_setting("auto_backup") == "on" else "on"
+            set_setting("auto_backup", new_value)
+            if new_value == "on":
+                set_setting("auto_backup_at", str(time.time()))
+            await query.edit_message_text(
+                "💾 بکاپ خودکار هفتگی "
+                + (
+                    "روشن شد؛ هر هفته خودش فایل بکاپ را برایت می‌فرستد."
+                    if new_value == "on"
+                    else "خاموش شد."
+                )
+                + "\n\n"
+                + admin_text(),
+                reply_markup=admin_kb(),
+            )
+
         elif data == "voice:toggle":
             new_value = "off" if get_setting("voice_reply") == "on" else "on"
             set_setting("voice_reply", new_value)
@@ -5342,6 +5662,12 @@ async def handle_flow_text(
         await chat.send_message("🌐 در حال جستجو در اینترنت...")
         try:
             results = await web_search(text)
+            pages = await asyncio.gather(
+                *(fetch_page_text(r["url"]) for r in results[:3])
+            )
+            for result, page_text in zip(results, pages, strict=False):
+                if page_text:
+                    result["snippet"] = (result["snippet"] + "\n" + page_text)[:2200]
         except Exception as exc:  # noqa: BLE001
             await chat.send_message(
                 f"❌ جستجو ناموفق بود: {exc}", reply_markup=back_kb()
@@ -5844,6 +6170,7 @@ async def post_init(app: Application) -> None:
         logger.warning("Could not set bot profile: %s", exc)
     asyncio.create_task(reminder_loop(app.bot))
     asyncio.create_task(watchdog_loop(app.bot))
+    asyncio.create_task(auto_backup_loop(app.bot))
     logger.info("LOGIX AI is running. Admin ID: %s", ADMIN_ID)
 
 
