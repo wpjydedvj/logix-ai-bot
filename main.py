@@ -557,6 +557,7 @@ def main_menu_kb() -> InlineKeyboardMarkup:
              btn("👑 پنل مدیریت", "admin", "success")],
             [btn("📁 پروژه‌های من", "projects", "success"),
              btn("📊 آمار مصرف", "stats", "primary")],
+            [btn("🧩 قالب‌های آماده ربات", "templates", "success")],
             [btn("🧹 پاک‌کردن حافظه", "clear", "danger"),
              btn("ℹ️ راهنما", "help", "primary")],
         ]
@@ -1915,6 +1916,228 @@ def project_detail_kb(project_id: int) -> InlineKeyboardMarkup:
     )
 
 
+# ============================================================
+# قالب‌های آماده ربات (سؤال‌های دکمه‌ای، بعد ساخت پروژه کامل)
+# هر سؤال: (کلید، برچسب خلاصه، متن سؤال، گزینه‌ها یا None برای متن آزاد)
+# ============================================================
+TEMPLATES = {
+    "shop": {
+        "title": "🛒 ربات فروشگاهی",
+        "desc": "فروش محصول با سبد خرید، پرداخت و پنل مدیریت",
+        "features": (
+            "لیست دسته‌بندی و محصولات با عکس و قیمت، سبد خرید، ثبت سفارش با "
+            "نام و شماره تماس و آدرس، ارسال سفارش برای مدیر، پنل مدیریت برای "
+            "افزودن و حذف و ویرایش محصول و دیدن سفارش‌ها، دیتابیس SQLite خودکار"
+        ),
+        "questions": [
+            ("name", "اسم فروشگاه", "اسم فروشگاهت چیست؟ همان را بنویس و بفرست.", None),
+            ("payment", "روش پرداخت", "پرداخت چطور باشد؟",
+             ["💳 کارت‌به‌کارت", "🏦 درگاه پرداخت زرین‌پال", "🔀 هر دو روش"]),
+            ("product_type", "نوع محصول", "چه محصولی می‌فروشی؟",
+             ["📦 محصول فیزیکی", "💾 محصول دیجیتال", "🔀 هر دو"]),
+            ("forced_join", "عضویت اجباری", "عضویت اجباری در کانال داشته باشد؟",
+             ["✅ بله", "❌ نه"]),
+            ("admin_panel", "پنل مدیریت", "پنل مدیریت برای اضافه‌کردن محصول داشته باشد؟",
+             ["✅ بله", "❌ نه، محصولات داخل کد ثابت باشند"]),
+        ],
+    },
+    "group": {
+        "title": "👥 ربات مدیریت گروه",
+        "desc": "ضد اسپم، خوش‌آمد، اخطار و بن خودکار",
+        "features": (
+            "حذف خودکار لینک و تبلیغ و فحش، خوش‌آمدگویی به عضو جدید، سیستم "
+            "اخطار و بن بعد از ۳ اخطار، سکوت‌کردن کاربر (میوت)، دستورهای "
+            "مدیر گروه برای بن و آن‌بن و حذف پیام، آمار گروه، دیتابیس SQLite خودکار"
+        ),
+        "questions": [
+            ("name", "اسم ربات", "اسم ربات مدیریت گروهت چیست؟ همان را بنویس و بفرست.", None),
+            ("anti_spam", "ضد اسپم", "حذف خودکار لینک و تبلیغ داشته باشد؟",
+             ["✅ بله", "❌ نه"]),
+            ("welcome", "خوش‌آمدگویی", "به عضو جدید پیام خوش‌آمد بفرستد؟",
+             ["✅ بله", "❌ نه"]),
+            ("warn_system", "سیستم اخطار", "سیستم اخطار و بن خودکار داشته باشد؟",
+             ["✅ بله، بعد از ۳ اخطار بن شود", "❌ نه"]),
+            ("captcha", "تأیید عضو جدید", "عضو جدید اول با دکمه تأیید کند که ربات نیست؟",
+             ["✅ بله", "❌ نه"]),
+        ],
+    },
+    "downloader": {
+        "title": "⬇️ ربات دانلودر",
+        "desc": "دانلود ویدیو و عکس از شبکه‌های اجتماعی با لینک",
+        "features": (
+            "کاربر لینک می‌فرستد و ربات فایل را دانلود و ارسال می‌کند، نمایش "
+            "حجم و کیفیت، مدیریت خطای لینک خراب، محدودیت حجم فایل تلگرام، "
+            "آمار دانلودها برای مدیر، دیتابیس SQLite خودکار"
+        ),
+        "questions": [
+            ("name", "اسم ربات", "اسم ربات دانلودرت چیست؟ همان را بنویس و بفرست.", None),
+            ("sources", "منبع دانلود", "از کجا دانلود کند؟",
+             ["📸 اینستاگرام", "▶️ یوتیوب", "🌐 همه (اینستاگرام، یوتیوب، تیک‌تاک)"]),
+            ("quality", "کیفیت", "انتخاب کیفیت ویدیو داشته باشد؟",
+             ["✅ بله، کاربر انتخاب کند", "❌ نه، بهترین کیفیت خودکار"]),
+            ("forced_join", "عضویت اجباری", "عضویت اجباری در کانال داشته باشد؟",
+             ["✅ بله", "❌ نه"]),
+        ],
+    },
+    "channel": {
+        "title": "📢 ربات کانال و پست خودکار",
+        "desc": "ساخت و زمان‌بندی پست برای کانال تلگرام",
+        "features": (
+            "مدیر متن و عکس را برای ربات می‌فرستد و ربات آن را با قالب زیبا "
+            "در کانال منتشر می‌کند، پیش‌نمایش قبل از ارسال، زمان‌بندی پست برای "
+            "ساعت مشخص، امضای ثابت زیر پست‌ها، صف پست‌های در انتظار، "
+            "دیتابیس SQLite خودکار"
+        ),
+        "questions": [
+            ("name", "اسم کانال", "اسم کانالت چیست؟ همان را بنویس و بفرست.", None),
+            ("post_type", "نوع پست", "چه نوع پستی منتشر کند؟",
+             ["📝 فقط متن", "🖼 متن و عکس", "🎬 متن، عکس و ویدیو"]),
+            ("schedule", "زمان‌بندی", "زمان‌بندی پست داشته باشد؟",
+             ["⏰ بله، ساعت انتشار را انتخاب کنم", "⚡ نه، فوری منتشر شود", "🔀 هر دو"]),
+            ("signature", "امضای پست", "زیر همه پست‌ها امضای ثابت کانال بیاید؟",
+             ["✅ بله", "❌ نه"]),
+        ],
+    },
+    "support": {
+        "title": "🎫 ربات پشتیبانی و تیکت",
+        "desc": "دریافت پیام کاربر و پاسخ مدیر از داخل ربات",
+        "features": (
+            "کاربر تیکت ثبت می‌کند و مدیر از داخل ربات جواب می‌دهد، دسته‌بندی "
+            "تیکت‌ها، وضعیت باز و بسته، اطلاع‌رسانی به مدیر هنگام تیکت جدید، "
+            "بخش سؤال‌های پرتکرار، دیتابیس SQLite خودکار"
+        ),
+        "questions": [
+            ("name", "اسم مجموعه", "اسم مجموعه یا کسب‌وکارت چیست؟ همان را بنویس و بفرست.", None),
+            ("categories", "دسته‌بندی تیکت", "تیکت‌ها دسته‌بندی داشته باشند؟",
+             ["✅ بله (فنی، مالی، عمومی)", "❌ نه، همه در یک بخش"]),
+            ("faq", "سؤال‌های پرتکرار", "بخش سؤال‌های پرتکرار داشته باشد؟",
+             ["✅ بله", "❌ نه"]),
+            ("notify", "اطلاع به مدیر", "هنگام تیکت جدید به مدیر پیام اطلاع برود؟",
+             ["✅ بله", "❌ نه"]),
+        ],
+    },
+    "price": {
+        "title": "💱 ربات قیمت ارز و طلا",
+        "desc": "قیمت لحظه‌ای دلار، طلا و ارز دیجیتال",
+        "features": (
+            "نمایش قیمت لحظه‌ای با دکمه‌های شیشه‌ای، به‌روزرسانی خودکار قیمت‌ها، "
+            "ماشین‌حساب تبدیل ارز، هشدار تغییر قیمت برای کاربر، ارسال خودکار "
+            "قیمت در ساعت مشخص به کانال یا کاربر، دیتابیس SQLite خودکار"
+        ),
+        "questions": [
+            ("name", "اسم ربات", "اسم ربات قیمتت چیست؟ همان را بنویس و بفرست.", None),
+            ("items", "قیمت چه چیزی", "قیمت چه چیزی را نشان بدهد؟",
+             ["💵 دلار و طلا", "🪙 ارز دیجیتال", "🌐 همه (دلار، طلا، کریپتو)"]),
+            ("auto_send", "ارسال خودکار", "قیمت را خودکار هم بفرستد؟",
+             ["⏰ هر ساعت", "📅 روزی یک بار", "👆 نه، فقط با دکمه کاربر"]),
+            ("alert", "هشدار قیمت", "کاربر بتواند هشدار قیمت بگذارد؟",
+             ["✅ بله", "❌ نه"]),
+        ],
+    },
+}
+
+
+def start_template_flow(key: str) -> dict:
+    return {"template": key, "step": 0, "answers": {}}
+
+
+def current_template_question(flow: dict):
+    template = TEMPLATES[flow["template"]]
+    if flow["step"] >= len(template["questions"]):
+        return None
+    return template["questions"][flow["step"]]
+
+
+def answer_template(flow: dict, value: str) -> bool:
+    """پاسخ سؤال فعلی را ثبت می‌کند؛ True یعنی سؤال‌ها تمام شده‌اند."""
+    question = current_template_question(flow)
+    if question is None:
+        return True
+    flow["answers"][question[0]] = value.strip()
+    flow["step"] += 1
+    return current_template_question(flow) is None
+
+
+def template_summary(flow: dict) -> str:
+    template = TEMPLATES[flow["template"]]
+    lines = [f"{template['title']}", "━━━━━━━━━━━━━━"]
+    for key, label, _text, _options in template["questions"]:
+        lines.append(f"• {label}: {flow['answers'].get(key, '—')}")
+    return "\n".join(lines)
+
+
+def build_template_prompt(flow: dict) -> str:
+    template = TEMPLATES[flow["template"]]
+    answers = "\n".join(
+        f"- {label}: {flow['answers'].get(key, '—')}"
+        for key, label, _text, _options in template["questions"]
+    )
+    return (
+        f"یک {template['title']} کامل و آماده اجرا با پایتون و کتابخانه "
+        "python-telegram-bot بساز.\n\n"
+        f"مشخصات انتخاب‌شده توسط کاربر:\n{answers}\n\n"
+        f"قابلیت‌های لازم: {template['features']}.\n\n"
+        "شرایط ساخت:\n"
+        "- همه متن‌های ربات فارسی و ساده باشند و همه‌چیز دکمه‌ای باشد؛ "
+        "دکمه‌های شیشه‌ای رنگی با style های primary و success و danger.\n"
+        "- در بالای main.py فقط دو مقدار BOT_TOKEN و ADMIN_ID برای ویرایش باشد "
+        "و بقیه تنظیم‌ها (مثل آیدی کانال یا شماره کارت) هم همان بالا با توضیح فارسی بیاید.\n"
+        "- دیتابیس SQLite هنگام اولین اجرا خودکار ساخته شود.\n"
+        "- پنل مدیریت فقط برای ADMIN_ID باز شود.\n"
+        "- کد کامل و بدون TODO و جای خالی باشد و خطاها مدیریت شوند تا ربات کرش نکند.\n"
+        "- فایل‌ها: `main.py` و `requirements.txt` و `README.md` آموزشی فارسی "
+        "برای راه‌اندازی روی Wispbyte.\n"
+        "- در پایان کوتاه بگو چطور توکن بگیرد، کجا وارد کند و چطور روشنش کند."
+    )
+
+
+def templates_text() -> str:
+    return ("🧩 قالب‌های آماده ربات\n━━━━━━━━━━━━━━\n"
+            "یک قالب را انتخاب کن؛ چند سؤال ساده دکمه‌ای می‌پرسم و بعد "
+            "پروژه کامل و آماده آپلود در Wispbyte را تحویل می‌دهم 👇")
+
+
+def templates_kb() -> InlineKeyboardMarkup:
+    rows, row = [], []
+    for key, template in TEMPLATES.items():
+        row.append(btn(template["title"], f"template:start:{key}", "primary"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([btn("🏠 منوی اصلی", "menu", "success")])
+    return InlineKeyboardMarkup(rows)
+
+
+def template_question_view(flow: dict) -> tuple[str, InlineKeyboardMarkup]:
+    template = TEMPLATES[flow["template"]]
+    question = current_template_question(flow)
+    total = len(template["questions"])
+    text = (f"{template['title']}\n━━━━━━━━━━━━━━\n"
+            f"سؤال {flow['step'] + 1} از {total}:\n{question[2]}")
+    rows = []
+    if question[3]:
+        for index, option in enumerate(question[3]):
+            rows.append([btn(option, f"template:answer:{index}",
+                             "success" if index == 0 else "primary")])
+    rows.append([btn("❌ انصراف", "templates", "danger")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+def template_summary_view(flow: dict) -> tuple[str, InlineKeyboardMarkup]:
+    text = (template_summary(flow)
+            + "\n\nهمه‌چیز آماده است؛ بسازمش؟")
+    kb = InlineKeyboardMarkup(
+        [
+            [btn("🚀 بله، بسازش", "template:build", "success")],
+            [btn("🔁 از اول", f"template:start:{flow['template']}", "primary"),
+             btn("❌ انصراف", "templates", "danger")],
+        ]
+    )
+    return text, kb
+
+
 HELP_TEXT = (
     "ℹ️ راهنمای LOGIX AI\n"
     "━━━━━━━━━━━━━━\n"
@@ -1936,6 +2159,8 @@ HELP_TEXT = (
     "🗂 ادامه و ساده‌کردن هر پروژه به صورت نسخه جدید زیر همان پروژه ذخیره می‌شود.\n\n"
     "💾 از پنل مدیریت می‌توانی بکاپ دیتابیس بگیری؛ برای بازگردانی، همان فایل "
     "بکاپ را برای ربات بفرست.\n\n"
+    "🧩 قالب‌های آماده: ربات فروشگاهی، مدیریت گروه، دانلودر، کانال، پشتیبانی "
+    "و قیمت ارز؛ چند سؤال دکمه‌ای جواب بده و پروژه کامل را تحویل بگیر.\n\n"
     "❌ هنگام فکر کردن ربات، با دکمه قرمز می‌توانی درخواست را لغو کنی."
 )
 
@@ -2132,6 +2357,52 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await query.edit_message_text(
                 "↩️ بازگردانی لغو شد؛ دیتابیس فعلی دست نخورده ماند.",
                 reply_markup=admin_kb())
+
+        elif data == "templates":
+            context.user_data.pop("flow", None)
+            context.user_data.pop("template_flow", None)
+            await query.edit_message_text(templates_text(), reply_markup=templates_kb())
+
+        elif data.startswith("template:start:"):
+            key = data.rsplit(":", 1)[1]
+            if key not in TEMPLATES:
+                await query.edit_message_text(
+                    templates_text(), reply_markup=templates_kb())
+            else:
+                flow = start_template_flow(key)
+                context.user_data["template_flow"] = flow
+                text, kb = template_question_view(flow)
+                await query.edit_message_text(text, reply_markup=kb)
+
+        elif data.startswith("template:answer:"):
+            flow = context.user_data.get("template_flow")
+            question = current_template_question(flow) if flow else None
+            if not flow or not question or not question[3]:
+                await query.edit_message_text(
+                    templates_text(), reply_markup=templates_kb())
+            else:
+                index = int(data.rsplit(":", 1)[1])
+                value = question[3][index] if 0 <= index < len(question[3]) else ""
+                if answer_template(flow, value):
+                    text, kb = template_summary_view(flow)
+                else:
+                    text, kb = template_question_view(flow)
+                await query.edit_message_text(text, reply_markup=kb)
+
+        elif data == "template:build":
+            flow = context.user_data.pop("template_flow", None)
+            if not flow:
+                await query.edit_message_text(
+                    templates_text(), reply_markup=templates_kb())
+            else:
+                template = TEMPLATES[flow["template"]]
+                name = flow["answers"].get("name", "")
+                context.user_data["mode"] = "write"
+                await process_ai_request(
+                    update, context, build_template_prompt(flow), "write",
+                    project_title=f"{template['title']} {name}".strip()[:60],
+                    history_prompt=f"ساخت {template['title']} {name}".strip(),
+                )
 
         elif data == "stats":
             context.user_data.pop("flow", None)
@@ -2365,6 +2636,17 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     if await handle_flow_text(update, context, text):
         return
+
+    template_flow = context.user_data.get("template_flow")
+    if template_flow:
+        question = current_template_question(template_flow)
+        if question and not question[3]:  # سؤال متن آزاد قالب
+            if answer_template(template_flow, text):
+                view_text, kb = template_summary_view(template_flow)
+            else:
+                view_text, kb = template_question_view(template_flow)
+            await update.effective_message.reply_text(view_text, reply_markup=kb)
+            return
 
     mode = context.user_data.get("mode", "write")
     pre_test = ""
