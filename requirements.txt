@@ -1,2 +1,4 @@
 python-telegram-bot>=22.7,<23
+httpx>=0.27,<1
+cryptography>=42,<47
 pypdf>=5.0,<7

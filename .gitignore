@@ -1,6 +1,10 @@
 # دیتابیس ربات (مدل‌ها و کلیدهای API) نباید در گیت ذخیره شود
 logix.db
 logix.db-journal
+.logix_secret
+logix.db.bak
+logix.db-shm
+logix.db-wal
 
 # فایل‌های موقت پایتون
 __pycache__/
