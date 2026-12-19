@@ -827,20 +827,6 @@ def cancel_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[btn("❌ لغو درخواست", "cancel", "danger")]])
 
 
-def quick_kb(project_id: int | None = None) -> InlineKeyboardMarkup:
-    """دکمه‌های سریع زیر هر پاسخ: ادامه، توضیح ساده، ساده‌تر کردن کد."""
-    ref = project_id or 0
-    return InlineKeyboardMarkup(
-        [
-            [
-                btn("▶️ ادامه بده", f"quick:continue:{ref}", "success"),
-                btn("📖 توضیح بده", f"quick:explain:{ref}", "primary"),
-                btn("🪶 ساده‌ترش کن", f"quick:simplify:{ref}", "primary"),
-            ],
-        ]
-    )
-
-
 def welcome_text() -> str:
     model = active_model()
     if model:
@@ -2063,37 +2049,31 @@ async def deliver_answer(
     files: list[dict] | None = None,
     notice: str = "",
 ) -> None:
-    """توضیحات متنی، کدها به صورت فایل و دکمه‌های سریع زیر آخرین پیام."""
+    """توضیحات متنی و کدها به صورت فایل ارسال می‌شوند."""
     if files is None:
         files = code_files(extract_named_blocks(answer))
     explanation = CODE_BLOCK_RE.sub("📄 کد در فایل زیر ارسال شد.", answer).strip()
     explanation = re.sub(r"\n{3,}", "\n\n", explanation)
     if notice:
         explanation = notice + ("\n\n" + explanation if explanation else "")
-    kb = quick_kb(project_id)
 
     chunks = split_text(explanation) if explanation else []
-    for i, chunk in enumerate(chunks):
-        last = i == len(chunks) - 1 and not files and not test_report
-        await chat.send_message(chunk, reply_markup=kb if last else None)
+    for chunk in chunks:
+        await chat.send_message(chunk)
 
-    for i, item in enumerate(files):
-        last = i == len(files) - 1 and not test_report
+    for item in files:
         await chat.send_document(
             document=io.BytesIO(item["code"].encode("utf-8")),
             filename=item["filename"],
             caption=f"💻 {item['filename']} | زبان: {item['lang']}",
-            reply_markup=kb if last else None,
         )
 
     if test_report:
-        report_chunks = split_text(test_report)
-        for i, chunk in enumerate(report_chunks):
-            last = i == len(report_chunks) - 1
-            await chat.send_message(chunk, reply_markup=kb if last else None)
+        for chunk in split_text(test_report):
+            await chat.send_message(chunk)
 
     if not chunks and not files and not test_report:
-        await chat.send_message(answer[:3500], reply_markup=kb)
+        await chat.send_message(answer[:3500])
 
 
 async def process_ai_request(
@@ -2702,11 +2682,6 @@ def project_detail_kb(project_id: int) -> InlineKeyboardMarkup:
             [
                 btn("📥 دانلود فایل‌ها", f"project:download:{project_id}", "success"),
                 btn("🗜 دانلود زیپ", f"project:zip:{project_id}", "primary"),
-            ],
-            [
-                btn("▶️ ادامه بده", f"quick:continue:{project_id}", "success"),
-                btn("📖 توضیح بده", f"quick:explain:{project_id}", "primary"),
-                btn("🪶 ساده‌ترش کن", f"quick:simplify:{project_id}", "primary"),
             ],
             [
                 btn("🗑 حذف پروژه", f"project:delete:{project_id}", "danger"),
@@ -3491,7 +3466,6 @@ HELP_TEXT = (
     "📁 پروژه‌های من: هر کدی که ساخته شود خودکار ذخیره می‌شود و می‌توانی "
     "دوباره فایل یا زیپ آن را دانلود کنی.\n\n"
     "📊 آمار مصرف: تعداد درخواست و توکن مصرفی هر مدل را نشان می‌دهد.\n\n"
-    "▶️ زیر هر پاسخ دکمه‌های «ادامه بده»، «توضیح بده» و «ساده‌ترش کن» هست.\n\n"
     "🔄 اگر مدل فعال خطا بدهد، ربات خودش مدل بعدی را امتحان می‌کند و پاسخ را زنده "
     "همان‌طور که نوشته می‌شود نشان می‌دهد.\n\n"
     "🗂 ادامه و ساده‌کردن هر پروژه به صورت نسخه جدید زیر همان پروژه ذخیره می‌شود.\n\n"
@@ -3987,81 +3961,6 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                             ]
                         ]
                     ),
-                )
-
-        elif data.startswith("quick:"):
-            _q, action, ref = data.split(":", 2)
-            project = get_project(int(ref)) if ref.isdigit() and int(ref) else None
-            prev_answer = (
-                project["answer"]
-                if project
-                else context.user_data.get("last_answer", "")
-            )
-            base_title = (
-                project["title"]
-                if project
-                else context.user_data.get("last_title", "پروژه")
-            )
-            if not prev_answer:
-                await query.message.chat.send_message(
-                    "⚠️ پاسخ قبلی پیدا نشد؛ درخواستت را دوباره بنویس.",
-                    reply_markup=back_kb(),
-                )
-            else:
-                quick_prompts = {
-                    "continue": (
-                        "▶️ ادامه بده",
-                        "write",
-                        (
-                            "ادامه همان پاسخ قبلی را بده. اگر کد ناقص بود کاملش کن و "
-                            "نسخه کامل و نهایی کد را داخل بلوک کد بده؛ بخش‌های قبلی را تکرار نکن."
-                        ),
-                    ),
-                    "explain": (
-                        "📖 توضیح بده",
-                        "chat",
-                        (
-                            "پاسخ و کد قبلی را به زبان خیلی ساده و قدم‌به‌قدم برای یک "
-                            "مبتدی توضیح بده؛ هر بخش کد چه کاری می‌کند و چطور اجراش کنم. "
-                            "کد جدید ننویس مگر برای مثال کوتاه لازم باشد."
-                        ),
-                    ),
-                    "simplify": (
-                        "🪶 ساده‌ترش کن",
-                        "write",
-                        (
-                            "همان کد قبلی را ساده‌تر و کوتاه‌تر بازنویسی کن، بدون حذف "
-                            "قابلیت اصلی. نسخه کامل کد ساده‌شده را داخل بلوک کد بده و "
-                            "کوتاه بگو چه چیزی ساده شد."
-                        ),
-                    ),
-                }
-                label, mode, instruction = quick_prompts.get(
-                    action, quick_prompts["continue"]
-                )
-                context.user_data["mode"] = mode
-                parent_id = (
-                    project_root_id(project)
-                    if project and action in ("continue", "simplify")
-                    else None
-                )
-                suffix = (
-                    ""
-                    if parent_id
-                    else {
-                        "continue": " (ادامه)",
-                        "explain": " (توضیح)",
-                        "simplify": " (نسخه ساده)",
-                    }[action]
-                )
-                await process_ai_request(
-                    update,
-                    context,
-                    f"{instruction}\n\n--- پاسخ قبلی ---\n{prev_answer[:12000]}",
-                    mode,
-                    project_title=(base_title + suffix)[:60],
-                    history_prompt=f"{label}: {base_title}",
-                    parent_project_id=parent_id,
                 )
 
         elif data == "clear":
