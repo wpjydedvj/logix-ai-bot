@@ -24,6 +24,7 @@ import time
 import zipfile
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlparse
 from xml.etree import ElementTree
 
 import httpx
@@ -89,6 +90,8 @@ PROVIDERS = {
     "deepseek": ("DeepSeek", "https://api.deepseek.com"),
     "together": ("Together AI", "https://api.together.xyz/v1"),
     "gemini": ("Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai"),
+    "pirouter": ("PiRouter", "https://api.pirouter.ai/v1"),
+    "100milionseek": ("100milionseek", "https://100milionseek.top/v1"),
     "custom": ("سایت دیگر (سفارشی)", ""),
 }
 
@@ -322,9 +325,25 @@ def mask_key(key: str) -> str:
 
 
 def normalize_base_url(url: str) -> str:
+    """آدرس API را اصلاح می‌کند تا اشتباه‌های رایج کاربر خطا ندهند.
+
+    مثال: pirouter.ai ← https://api.pirouter.ai/v1
+          100milionseek.top ← https://100milionseek.top/v1
+    """
     url = url.strip().rstrip("/")
+    if url and "://" not in url:
+        url = "https://" + url
     if url.endswith("/chat/completions"):
         url = url[: -len("/chat/completions")]
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host in ("pirouter.ai", "www.pirouter.ai"):
+        return "https://api.pirouter.ai/v1"
+    if host in ("100milionseek.top", "www.100milionseek.top"):
+        return "https://100milionseek.top/v1"
+    if parsed.path in ("", "/") and host and host != "api.deepseek.com":
+        # بیشتر سایت‌های سازگار با OpenAI مسیر /v1 دارند.
+        url = url.rstrip("/") + "/v1"
     return url.rstrip("/")
 
 
@@ -1369,9 +1388,9 @@ async def handle_flow_text(update: Update, context: ContextTypes.DEFAULT_TYPE,
 
     if step == "base_url":
         url = normalize_base_url(text)
-        if not url.startswith(("http://", "https://")):
+        if "." not in url:
             await chat.send_message(
-                "⚠️ آدرس باید با https:// شروع شود. دوباره بفرست:",
+                "⚠️ آدرس API معتبر نیست. مثال: https://api.example.com/v1\nدوباره بفرست:",
                 reply_markup=cancel_row,
             )
             return True

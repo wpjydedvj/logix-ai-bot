@@ -94,6 +94,8 @@ ADMIN_ID = 123456789
 | DeepSeek | `deepseek-chat` |
 | Together AI | `meta-llama/Llama-3.3-70B-Instruct-Turbo` |
 | Google Gemini | `gemini-2.0-flash` |
+| PiRouter | به شکل `vendor/model`، مثال: `openai/gpt-4o-mini` |
+| 100milionseek | `deepseek-v4.1-flash-free` |
 | سایت دیگر | هر سایتی با API سازگار با OpenAI؛ آدرس API را خودت وارد می‌کنی |
 
 نام دقیق مدل را از همان سایتی بردار که کلید API را گرفته‌ای.
