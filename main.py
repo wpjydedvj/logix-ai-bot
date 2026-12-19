@@ -2757,14 +2757,18 @@ def admin_text() -> str:
         if broken
         else ""
     )
+    today = usage_summary()["today"]
     return (
         "👑 پنل مدیریت LOGIX AI\n"
         "━━━━━━━━━━━━━━\n"
         + warning
         + f"🤖 مدل فعال: {model['name'] if model else '—'}\n"
-        f"📦 مدل‌ها: {len(models)}  |  📁 پروژه‌ها: {len(list_projects(1000))}\n"
+        f"📦 مدل‌ها: {fa_digits(len(models))}  |  "
+        f"📁 پروژه‌ها: {fa_digits(len(list_projects(1000)))}\n"
+        f"📅 امروز: {fa_digits(today['req'])} درخواست  |  "
+        f"🔢 {fmt_number(today['tokens'])} توکن\n"
         f"💾 دیتابیس: {db_size}  |  آخرین بکاپ: {get_setting('last_backup') or '—'}\n"
-        f"⏱ روشن از {uptime_min} دقیقه پیش\n\n"
+        f"⏱ روشن از {fa_digits(uptime_min)} دقیقه پیش\n\n"
         "👇 انتخاب کن"
     )
 
@@ -2806,9 +2810,56 @@ def admin_kb() -> InlineKeyboardMarkup:
                     "success",
                 ),
             ],
+            [
+                btn("📈 داشبورد مصرف", "dashboard", "success"),
+                btn("🧹 پاک‌سازی کش", "cache:clear", "danger"),
+            ],
             [btn("🏠 منوی اصلی", "menu", "primary")],
         ]
     )
+
+
+def dashboard_text() -> str:
+    """داشبورد حرفه‌ای مصرف ۷ روز اخیر با نمودار متنی."""
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS req, "
+            "COALESCE(SUM(total_tokens), 0) AS tokens, "
+            "COALESCE(SUM(success), 0) AS ok "
+            "FROM usage_log GROUP BY day ORDER BY day DESC LIMIT 7"
+        ).fetchall()
+    lines = ["📈 داشبورد مصرف LOGIX AI", "━━━━━━━━━━━━━━", "📅 ۷ روز اخیر"]
+    if not rows:
+        lines.append("هنوز درخواستی ثبت نشده است.")
+    else:
+        max_req = max(row["req"] for row in rows) or 1
+        for row in reversed(rows):
+            bar = "▰" * max(1, round(row["req"] / max_req * 10))
+            bar += "▱" * (10 - len(bar))
+            lines.append(
+                f"{row['day']}  {bar}  {fa_digits(row['req'])} درخواست"
+                f"  |  🔢 {fmt_number(row['tokens'])}"
+            )
+    summary = usage_summary()
+    total = summary["total"]
+    rate = round(total["ok"] / total["req"] * 100) if total["req"] else 0
+    lines += [
+        "",
+        "🏆 بهترین مدل‌ها",
+        "━━━━━━━━━━━━━━",
+    ]
+    medals = ["🥇", "🥈", "🥉"]
+    for i, row in enumerate(summary["per_model"][:3]):
+        lines.append(
+            f"{medals[i]} {row['model_name']} — {fa_digits(row['req'])} درخواست"
+        )
+    lines += [
+        "",
+        f"🎯 نرخ موفقیت کلی: {fa_digits(rate)}٪",
+        f"💬 مجموع درخواست‌ها: {fmt_number(total['req'])}",
+        f"🔢 مجموع توکن‌ها: {fmt_number(total['tokens'])}",
+    ]
+    return "\n".join(lines)
 
 
 def models_kb(action: str = "view") -> InlineKeyboardMarkup:
@@ -3389,6 +3440,43 @@ TEMPLATES = {
                 "هشدار قیمت",
                 "کاربر بتواند هشدار قیمت بگذارد؟",
                 ["✅ بله", "❌ نه"],
+            ),
+        ],
+    },
+    "font_changer": {
+        "title": "🔤 ربات تغییر فونت",
+        "desc": "متن را به فونت‌های زیبا و تزئینی تبدیل می‌کند",
+        "features": (
+            "تبدیل متن انگلیسی به بیش از ۳۰ فونت تزئینی یونیکد (بولد، ایتالیک، "
+            "گوتیک، حبابی، مربعی و...)، تزئین متن فارسی با نماد و قاب زیبا، "
+            "ساخت بیو و اسم زیبا برای اینستاگرام و تلگرام، کپی‌کردن هر فونت "
+            "با یک ضربه روی متن، محبوب‌ترین فونت‌ها و علاقه‌مندی‌ها، "
+            "پنل مدیریت با آمار کاربران و پیام همگانی، دیتابیس SQLite خودکار"
+        ),
+        "questions": [
+            (
+                "name",
+                "اسم ربات",
+                "اسم ربات تغییر فونت چیست؟ همان را بنویس و بفرست.",
+                None,
+            ),
+            (
+                "fonts",
+                "نوع فونت‌ها",
+                "چه فونت‌هایی داشته باشد؟",
+                ["🔤 انگلیسی تزئینی", "✨ فارسی تزئینی", "🌐 هر دو"],
+            ),
+            (
+                "extra",
+                "قابلیت اضافه",
+                "کدام قابلیت اضافه را داشته باشد؟",
+                ["📝 ساخت بیو اینستاگرام", "⭐ علاقه‌مندی‌ها", "🔥 هر دو"],
+            ),
+            (
+                "join",
+                "قفل کانال",
+                "برای استفاده عضویت در کانال اجباری باشد؟",
+                ["🔒 بله", "🔓 نه"],
             ),
         ],
     },
@@ -4258,7 +4346,7 @@ HELP_TEXT = (
     "بکاپ را برای ربات بفرست.\n\n"
     "✨ قابلیت‌ها: قالب‌های آماده، جستجوی وب، ساخت عکس، یادآوری‌ها، "
     "پاسخ صوتی فارسی، خروجی PDF و پاک‌کردن حافظه در بخش قابلیت‌ها هستند.\n\n"
-    "🧩 قالب‌های آماده: ۲۴ قالب آماده ربات؛ چند سؤال دکمه‌ای جواب بده و "
+    "🧩 قالب‌های آماده: ۲۵ قالب آماده ربات؛ چند سؤال دکمه‌ای جواب بده و "
     "پروژه کامل را تحویل بگیر.\n\n"
     "🎙️ پاسخ صوتی: از قابلیت‌ها روشنش کن تا کنار هر پاسخ ویس فارسی هم بیاید.\n\n"
     "📄 خروجی PDF: آخرین پاسخ را از قابلیت‌ها به فایل PDF زیبا تبدیل کن.\n\n"
@@ -4839,73 +4927,93 @@ def is_safe_public_url(url: str) -> bool:
     return validate_base_url(url) is None
 
 
-async def agent_team(prompt: str) -> tuple[str, str]:
-    """تیم ایجنت‌ها: برنامه‌ریز، کدنویس و بازبین با هم پروژه را می‌سازند."""
+async def agent_team(prompt: str, progress=None) -> tuple[str, str]:
+    """تیم حرفه‌ای ایجنت‌ها: مدیر، معمار، طراح، کدنویس، امنیت، تست و بازبین."""
+
+    async def stage(text: str) -> None:
+        if progress:
+            try:
+                await progress(text)
+            except Exception:  # noqa: BLE001
+                logger.debug("Agent progress update failed")
+
     model = active_model()
     if not model:
         raise AIError("اول از پنل مدیریت یک مدل اضافه کن.", status=400)
-    plan = await call_ai(
-        model,
-        [
-            {
-                "role": "system",
-                "content": "برنامه‌ریز ارشد نرم‌افزار هستی. فارسی و کوتاه بنویس.",
-            },
-            {
-                "role": "user",
-                "content": "برای این درخواست یک برنامه ساخت کوتاه بده: "
-                f"فایل‌ها، قابلیت‌ها و قدم‌های ساخت.\n\n{prompt}",
-            },
-        ],
+
+    async def ask(role: str, task: str) -> str:
+        return await call_ai(
+            model,
+            [
+                {"role": "system", "content": role},
+                {"role": "user", "content": task},
+            ],
+        )
+
+    await stage("👔 مدیر پروژه در حال تحلیل درخواست و تقسیم کار است...")
+    plan = await ask(
+        "مدیر ارشد پروژه نرم‌افزاری هستی. فارسی، دقیق و ساخت‌یافته بنویس.",
+        "برای این درخواست سند ساخت بده: هدف، قابلیت‌های اصلی، فایل‌ها، "
+        f"دیتابیس، دکمه‌ها و قدم‌های ساخت.\n\nدرخواست: {prompt}",
     )
-    draft = await call_ai(
-        model,
-        [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": f"درخواست: {prompt}\n\nبرنامه تیم:\n{plan}\n\n"
-                "حالا پروژه کامل را دقیقاً طبق برنامه بساز؛ همه فایل‌ها با "
-                "نام واقعی داخل بلوک کد باشند.",
-            },
-        ],
+    await stage("🏗️ معمار و 🎨 طراح رابط هم‌زمان در حال کارند...")
+    architecture, design = await asyncio.gather(
+        ask(
+            "معمار نرم‌افزار هستی. فارسی و کوتاه بنویس.",
+            f"بر اساس این برنامه، معماری فنی بده: ساختار کد، دیتابیس، "
+            f"امنیت و کارایی.\n\n{plan}",
+        ),
+        ask(
+            "طراح رابط کاربری تلگرام هستی. فارسی و کوتاه بنویس.",
+            f"بر اساس این برنامه، طراحی پیام‌ها و دکمه‌های شیشه‌ای و "
+            f"تجربه کاربری را بده.\n\n{plan}",
+        ),
     )
+    await stage("💻 کدنویس ارشد در حال ساخت پروژه کامل است...")
+    draft = await ask(
+        SYSTEM_PROMPT,
+        f"درخواست: {prompt}\n\nبرنامه مدیر:\n{plan}\n\n"
+        f"معماری:\n{architecture}\n\nطراحی رابط:\n{design}\n\n"
+        "حالا پروژه کامل و حرفه‌ای را دقیقاً طبق این سندها بساز؛ "
+        "همه فایل‌ها با نام واقعی داخل بلوک کد باشند.",
+    )
+    await stage("🧪 تست خودکار و 🛡️ بازبینی امنیتی در حال انجام است...")
     blocks = extract_code_blocks(draft)
-    report = ""
+    test_ok = True
     if blocks:
-        ok, report = await asyncio.to_thread(test_all_blocks, blocks)
-        if not ok:
-            draft = await call_ai(
-                model,
-                [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {
-                        "role": "user",
-                        "content": "این پاسخ در تست خودکار خطا داد:\n"
-                        f"{report}\n\nپاسخ قبلی:\n{draft[:12000]}\n\n"
-                        "نسخه کامل اصلاح‌شده را بده.",
-                    },
-                ],
+        test_ok, report = await asyncio.to_thread(test_all_blocks, blocks)
+        if not test_ok:
+            await stage("🔧 باگ پیدا شد؛ کدنویس در حال اصلاح است...")
+            draft = await ask(
+                SYSTEM_PROMPT,
+                "این پاسخ در تست خودکار خطا داد:\n"
+                f"{report}\n\nپاسخ قبلی:\n{draft[:12000]}\n\n"
+                "نسخه کامل اصلاح‌شده را بده.",
             )
-    review = await call_ai(
-        model,
-        [
-            {
-                "role": "system",
-                "content": "بازبین ارشد هستی؛ فارسی، کوتاه و صادقانه نظر بده.",
-            },
-            {
-                "role": "user",
-                "content": "این پروژه ساخته شده است. در حداکثر ۵ خط بگو "
-                f"چه ساخته شد و قدم بعدی کاربر چیست:\n{draft[:6000]}",
-            },
-        ],
+            blocks = extract_code_blocks(draft)
+            if blocks:
+                test_ok, _report = await asyncio.to_thread(test_all_blocks, blocks)
+    security = await ask(
+        "متخصص امنیت نرم‌افزار هستی. فارسی و کوتاه بنویس.",
+        "این پروژه را از نظر امنیت بررسی کن و در حداکثر ۴ خط نتیجه را بگو "
+        f"(نکته مهم یا تأیید امنیت):\n{draft[:8000]}",
+    )
+    await stage("🔍 بازبین نهایی در حال نمره‌دادن به پروژه است...")
+    review = await ask(
+        "بازبین ارشد کیفیت هستی. فارسی، کوتاه و صادقانه نظر بده.",
+        "این پروژه ساخته شده است. اول یک نمره کیفیت از ۱۰۰ بده "
+        "(به شکل: ⭐ نمره کیفیت: ۹۰ از ۱۰۰)، بعد در حداکثر ۴ خط بگو "
+        f"چه ساخته شد و قدم بعدی کاربر چیست:\n{draft[:6000]}",
     )
     summary = (
-        "🤖 تیم ایجنت‌ها کار را تمام کرد\n"
+        "🤖 تیم ایجنت‌ها پروژه را تحویل داد\n"
         "━━━━━━━━━━━━━━\n"
-        f"🗂 برنامه‌ریز:\n{format_answer(plan)}\n\n"
-        f"🔍 بازبین:\n{format_answer(review)}"
+        f"👔 مدیر پروژه:\n{format_answer(plan)}\n\n"
+        f"🏗️ معمار:\n{format_answer(architecture)}\n\n"
+        f"🎨 طراح رابط:\n{format_answer(design)}\n\n"
+        f"🧪 تست خودکار: {'✅ سالم' if test_ok else '⚠️ با هشدار تحویل شد'}\n\n"
+        f"🛡️ امنیت:\n{format_answer(security)}\n\n"
+        f"🔍 بازبین نهایی:\n{format_answer(review)}"
     )
     return summary, draft
 
@@ -5594,11 +5702,12 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             context.user_data["flow"] = {"step": "agents_prompt"}
             await query.edit_message_text(
                 "🤖 تیم ایجنت‌های هوش مصنوعی\n━━━━━━━━━━━━━━\n"
-                "چه پروژه‌ای می‌خواهی؟ بگو تا تیم شروع کند:\n"
-                "🗂 برنامه‌ریز برنامه می‌ریزد\n"
-                "💻 کدنویس پروژه را می‌سازد\n"
-                "🧪 تست خودکار انجام می‌شود\n"
-                "🔍 بازبین نتیجه را بررسی می‌کند",
+                "چه پروژه‌ای می‌خواهی؟ بگو تا تیم حرفه‌ای شروع کند:\n"
+                "👔 مدیر پروژه کار را تقسیم می‌کند\n"
+                "🏗️ معمار و 🎨 طراح هم‌زمان کار می‌کنند\n"
+                "💻 کدنویس ارشد پروژه را می‌سازد\n"
+                "🧪 تست خودکار و 🛡️ بازبینی امنیتی\n"
+                "🔍 بازبین نهایی نمره کیفیت می‌دهد",
                 reply_markup=InlineKeyboardMarkup(
                     [[btn("❌ انصراف", "features", "danger")]]
                 ),
@@ -5683,6 +5792,25 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 await query.edit_message_text(
                     result, reply_markup=project_detail_kb(project_id)
                 )
+
+        elif data == "dashboard":
+            await query.edit_message_text(
+                dashboard_text(),
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [btn("📊 آمار کامل مصرف", "stats", "success")],
+                        [btn("👑 پنل مدیریت", "admin", "primary")],
+                    ]
+                ),
+            )
+
+        elif data == "cache:clear":
+            with db() as conn:
+                conn.execute("DELETE FROM answer_cache")
+            await query.edit_message_text(
+                "🧹 حافظه سریع (کش پاسخ‌ها) پاک شد.\n\n" + admin_text(),
+                reply_markup=admin_kb(),
+            )
 
         elif data == "health":
             await query.edit_message_text(
@@ -5988,10 +6116,14 @@ async def handle_flow_text(
     if step == "agents_prompt":
         context.user_data.pop("flow", None)
         status = await chat.send_message(
-            "🤖 تیم ایجنت‌ها شروع کرد...\n🗂 برنامه‌ریز در حال برنامه‌ریزی است"
+            "🤖 تیم ایجنت‌ها شروع کرد...\n👔 مدیر پروژه در حال تحلیل است"
         )
+
+        async def show_progress(stage_text: str) -> None:
+            await status.edit_text(f"🤖 تیم ایجنت‌ها در حال کار است\n{stage_text}")
+
         try:
-            summary, draft = await agent_team(text)
+            summary, draft = await agent_team(text, progress=show_progress)
         except Exception as exc:  # noqa: BLE001
             await status.edit_text(
                 f"❌ تیم ایجنت‌ها ناموفق بود: {exc}", reply_markup=back_kb()
