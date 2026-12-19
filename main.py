@@ -1266,16 +1266,6 @@ def cancel_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[btn("❌ لغو درخواست", "cancel", "danger")]])
 
 
-def after_answer_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [
-            [btn("💻 درخواست جدید", "mode:write", "primary"),
-             btn("🐞 تست کد دیگر", "mode:debug", "success")],
-            [btn("🏠 منوی اصلی", "menu", "primary")],
-        ]
-    )
-
-
 def welcome_text() -> str:
     model = active_model()
     if model:
@@ -1859,7 +1849,6 @@ async def deliver_answer(chat, answer: str, test_report: str) -> None:
         for chunk in split_text(test_report):
             await chat.send_message(chunk)
 
-    await chat.send_message("✅ انجام شد. درخواست بعدی چیست؟", reply_markup=after_answer_kb())
 
 
 async def process_ai_request(
