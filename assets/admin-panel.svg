@@ -1,43 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="540" viewBox="0 0 1200 540" role="img" aria-label="LOGIX AI admin panel">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#0b1026"/>
-      <stop offset="0.55" stop-color="#17204d"/>
-      <stop offset="1" stop-color="#3b1470"/>
-    </linearGradient>
-    <linearGradient id="glow" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#38bdf8"/>
-      <stop offset="0.5" stop-color="#818cf8"/>
-      <stop offset="1" stop-color="#e879f9"/>
-    </linearGradient>
-    <linearGradient id="card" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#ffffff" stop-opacity="0.16"/>
-      <stop offset="1" stop-color="#ffffff" stop-opacity="0.05"/>
-    </linearGradient>
-  </defs>
-  <rect width="1200" height="540" rx="36" fill="url(#bg)"/>
-  <circle cx="1056" cy="65" r="227" fill="#7c3aed" opacity="0.25"/>
-  <circle cx="72" cy="513" r="205" fill="#0284c7" opacity="0.22"/>
-  
-  <text x="600" y="96" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="54" font-weight="800" fill="url(#glow)">👑 Admin Panel</text>
-  <text x="600" y="142" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="26" fill="#cbd5e1">Models • Stats • Projects • Backup — all with colorful glass buttons</text>
-
-  <rect x="90" y="190" width="310" height="118" rx="28" fill="url(#card)" stroke="#38bdf8" stroke-opacity="0.65" stroke-width="2"/>
-  <text x="145" y="266" font-size="52">🤖</text>
-  <text x="215" y="262" font-family="Segoe UI, Arial, sans-serif" font-size="30" font-weight="700" fill="#f8fafc">AI Models</text>
-  <rect x="440" y="190" width="310" height="118" rx="28" fill="url(#card)" stroke="#34d399" stroke-opacity="0.65" stroke-width="2"/>
-  <text x="495" y="266" font-size="52">✏️</text>
-  <text x="565" y="262" font-family="Segoe UI, Arial, sans-serif" font-size="30" font-weight="700" fill="#f8fafc">Edit Model</text>
-  <rect x="790" y="190" width="310" height="118" rx="28" fill="url(#card)" stroke="#818cf8" stroke-opacity="0.65" stroke-width="2"/>
-  <text x="845" y="266" font-size="52">🧪</text>
-  <text x="915" y="262" font-family="Segoe UI, Arial, sans-serif" font-size="30" font-weight="700" fill="#f8fafc">Test Model</text>
-  <rect x="90" y="340" width="310" height="118" rx="28" fill="url(#card)" stroke="#fbbf24" stroke-opacity="0.65" stroke-width="2"/>
-  <text x="145" y="416" font-size="52">📊</text>
-  <text x="215" y="412" font-family="Segoe UI, Arial, sans-serif" font-size="30" font-weight="700" fill="#f8fafc">Usage Stats</text>
-  <rect x="440" y="340" width="310" height="118" rx="28" fill="url(#card)" stroke="#e879f9" stroke-opacity="0.65" stroke-width="2"/>
-  <text x="495" y="416" font-size="52">📁</text>
-  <text x="565" y="412" font-family="Segoe UI, Arial, sans-serif" font-size="30" font-weight="700" fill="#f8fafc">Projects</text>
-  <rect x="790" y="340" width="310" height="118" rx="28" fill="url(#card)" stroke="#22d3ee" stroke-opacity="0.65" stroke-width="2"/>
-  <text x="845" y="416" font-size="52">💾</text>
-  <text x="915" y="412" font-family="Segoe UI, Arial, sans-serif" font-size="30" font-weight="700" fill="#f8fafc">Backup</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="420" viewBox="0 0 1200 420">
+<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+<stop offset="0" stop-color="#0b1026"/><stop offset=".55" stop-color="#123a7a"/><stop offset="1" stop-color="#0d7a4a"/>
+</linearGradient></defs>
+<rect width="1200" height="420" rx="36" fill="url(#g)"/>
+<circle cx="1050" cy="70" r="150" fill="#ffffff" opacity=".08"/>
+<circle cx="120" cy="360" r="180" fill="#ffffff" opacity=".06"/>
+<text x="600" y="150" text-anchor="middle" font-size="92">👑</text>
+<text x="600" y="250" text-anchor="middle" font-family="Tahoma, Arial" font-size="64" font-weight="bold" fill="#ffffff">پنل مدیریت</text>
+<text x="600" y="330" text-anchor="middle" font-family="Tahoma, Arial" font-size="36" fill="#dbeafe">مدل‌ها، آمار و بکاپ</text>
 </svg>
