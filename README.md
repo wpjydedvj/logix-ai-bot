@@ -1,6 +1,6 @@
 <div align="center">
 
-![LOGIX AI](assets/banner.svg)
+![LOGIX AI](assets/banner-fa.svg)
 
 # ✨🤖 LOGIX AI 🤖✨
 
@@ -24,9 +24,9 @@ LOGIX AI یک ربات تلگرامی شخصی کدنویسی است؛ بدون 
 
 ## ✨ قابلیت‌ها
 
-![ساخت ربات با یک جمله](assets/templates.svg)
+![ساخت ربات با یک جمله](assets/bots-fa.svg)
 
-![پنل مدیریت](assets/admin-panel.svg)
+![پنل مدیریت](assets/admin-fa.svg)
 
 | قابلیت | توضیح |
 | --- | --- |
@@ -151,7 +151,7 @@ ADMIN_ID = 123456789
 
 ## 👑 پنل مدیریت
 
-![پنل مدیریت LOGIX AI](assets/admin-panel.svg)
+![پنل مدیریت LOGIX AI](assets/admin-fa.svg)
 
 از پنل مدیریت همه‌چیز دست خودت است: افزودن و ویرایش کامل مدل‌ها
 (اسم، نام دقیق مدل، سرویس‌دهنده، آدرس API، کلید API، دمای پاسخ و حداکثر توکن)،
@@ -161,7 +161,7 @@ ADMIN_ID = 123456789
 
 ## 🧩 قالب‌های آماده ساخت ربات
 
-![قالب‌های آماده LOGIX AI](assets/templates.svg)
+![قالب‌های آماده LOGIX AI](assets/bots-fa.svg)
 
 ۳۰ قالب آماده برای ساخت ربات تلگرامی: فروشگاهی، مدیریت گروه، دانلودر،
 کانال و پست خودکار، پشتیبانی و تیکت، قیمت ارز و طلا، چت هوش مصنوعی،
