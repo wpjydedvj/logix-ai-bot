@@ -1,7 +1,4 @@
 # ============================================================
-# LOGIX AI — فایل اصلی ربات (رمزنگاری‌شده)
-# توکن و آیدی در فایل config.py است؛ این فایل را دست نزن.
-# برای هر آپدیت فقط همین فایل main.py جایگزین می‌شود.
 # ============================================================
 import base64
 import os
@@ -13,7 +10,6 @@ except Exception:
     BOT_TOKEN = ""
     ADMIN_ID = 0
 
-if BOT_TOKEN and "اینجا" not in str(BOT_TOKEN):
     os.environ.setdefault("BOT_TOKEN", str(BOT_TOKEN))
 if ADMIN_ID:
     os.environ.setdefault("ADMIN_ID", str(ADMIN_ID))
